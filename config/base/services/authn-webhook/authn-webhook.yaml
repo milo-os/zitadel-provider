@@ -160,6 +160,7 @@ spec:
               cpu: 10m
               memory: 64Mi
 
+      serviceAccountName: authn-webhook
       automountServiceAccountToken: false
       # The budget before SIGKILL: the 5 s preStop, one request (bounded at 10 s in the
       # server), about 1 s to close an HTTP/2 connection, and a margin.

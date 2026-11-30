@@ -27,8 +27,11 @@ func Errored(err error) Response {
 //
 // Pass a non-nil emailVerified for human identities and nil for machines. Never
 // pass nil to mean "could not determine" — an absent key admits.
-func Allowed(username, uid string, emailVerified *bool) Response {
-	return authenticationResponse(true, username, uid, "", iammiloapiscomv1alpha1.PlatformAccessStateApproved, emailVerified)
+//
+// platformAccess is the identity's User.status.platformAccess. Milo's
+// deny-unapproved-user policy rejects writes unless it is Approved.
+func Allowed(username, uid string, platformAccess iammiloapiscomv1alpha1.PlatformAccessState, emailVerified *bool) Response {
+	return authenticationResponse(true, username, uid, "", platformAccess, emailVerified)
 }
 
 func authenticationResponse(authenticated bool, username, uid, evaluationError string, state iammiloapiscomv1alpha1.PlatformAccessState, emailVerified *bool) Response {

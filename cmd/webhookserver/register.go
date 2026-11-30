@@ -58,6 +58,7 @@ type passkeyCodeMinter interface {
 // webhookDeps are the collaborators the endpoints are built from.
 type webhookDeps struct {
 	introspector   *token.Introspector
+	users          client.Reader
 	directClient   client.Client
 	allowedClients []string
 	newMinter      func(context.Context, *config.WebhookServerConfig) (passkeyCodeMinter, error)
@@ -95,7 +96,7 @@ func registerEndpoints(
 ) {
 	reg = shutdownSafeRegistrar{reg}
 
-	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector)
+	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users)
 	reg.Register(webhookv1.Endpoint, webhookv1)
 
 	if cfg.EmailVerificationTemplate != "" {

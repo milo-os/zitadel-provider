@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"go.miloapis.com/auth-provider-zitadel/pkg/token"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	"go.miloapis.com/auth-provider-zitadel/pkg/token"
 )
 
 type Webhook struct {
@@ -13,7 +15,8 @@ type Webhook struct {
 	Endpoint string
 }
 
-func NewAuthenticationWebhookV1(introspector *token.Introspector) *Webhook {
+// NewAuthenticationWebhookV1 returns the TokenReview webhook.
+func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader) *Webhook {
 	return &Webhook{
 		Handler: HandlerFunc(func(ctx context.Context, request Request) Response {
 			log := logf.Log.WithName("authentication-webhook").WithValues()
@@ -46,6 +49,13 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector) *Webhook {
 			}
 			sub := claims.Sub
 
+			// Fail closed: if the User cannot be read, the identity is not authenticated
+			user, err := lookupUser(ctx, users, sub)
+			if err != nil {
+				log.Error(err, "Failed to read the user's platform access state", "sub", sub)
+				return Denied("failed to read the user's platform access state")
+			}
+
 			// Email presence is the human/machine discriminator, matching
 			// EffectiveUsername. nil leaves the key off for machine identities;
 			// see Allowed for why absence and false are not interchangeable.
@@ -55,7 +65,9 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector) *Webhook {
 				emailVerified = &verified
 			}
 
-			return Allowed(username, sub, emailVerified)
+			platformAccess := platformAccessOf(user)
+
+			return Allowed(username, sub, platformAccess, emailVerified)
 		}),
 		Endpoint: "/apis/authentication.k8s.io/v1/tokenreviews",
 	}
