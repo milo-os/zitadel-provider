@@ -1,16 +1,20 @@
 package webhookserver
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/spf13/cobra"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	k8sconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -203,11 +207,23 @@ func runWebhookServer(cfg *config.WebhookServerConfig) error {
 		}
 	}
 
+	// Start the User informer with the manager, and hold the pod out of the
+	// Service until it has synced, so the first TokenReviews do not wait on a
+	// full list of Users or report every user as Pending.
+	userInformer, err := mgr.GetCache().GetInformer(ctx, &iamv1alpha1.User{})
+	if err != nil {
+		return fmt.Errorf("failed to create the User informer: %w", err)
+	}
+	if err := addUserCacheReadiness(mgr, userInformer); err != nil {
+		return err
+	}
+
 	log.Info("Setting up webhook server")
 	hookServer := mgr.GetWebhookServer()
 
 	registerEndpoints(ctx, hookServer, log, cfg, webhookDeps{
 		introspector:   introspector,
+		users:          mgr.GetClient(),
 		directClient:   directClient,
 		allowedClients: allowedClients,
 		newMinter:      newRecoveryMinter,
@@ -250,6 +266,13 @@ func newManager(restConfig *rest.Config, cfg *config.WebhookServerConfig, scheme
 func managerOptions(cfg *config.WebhookServerConfig, scheme *runtime.Scheme) manager.Options {
 	return manager.Options{
 		Scheme: scheme,
+		// The cache holds every User, for TokenReview, so it keeps only what
+		// TokenReview reads.
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&iamv1alpha1.User{}: {Transform: slimUser},
+			},
+		},
 		Metrics: server.Options{
 			BindAddress: cfg.MetricsBindAddress,
 		},
@@ -262,6 +285,25 @@ func managerOptions(cfg *config.WebhookServerConfig, scheme *runtime.Scheme) man
 			Port:         cfg.WebhookPort,
 		}),
 	}
+}
+
+// slimUser reduces a cached User to its name, resource version and platform
+// access state, the only fields TokenReview reads. Every User is cached, so
+// this keeps the webhook's memory small however many users there are.
+func slimUser(obj any) (any, error) {
+	user, ok := obj.(*iamv1alpha1.User)
+	if !ok {
+		return obj, nil
+	}
+	return &iamv1alpha1.User{
+		TypeMeta: user.TypeMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            user.Name,
+			UID:             user.UID,
+			ResourceVersion: user.ResourceVersion,
+		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: user.Status.PlatformAccess},
+	}, nil
 }
 
 // probeAdder is the part of the manager addProbes needs.
@@ -281,6 +323,28 @@ func addProbes(mgr probeAdder, hookServer ctrlwebhook.Server) error {
 	}
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return fmt.Errorf("failed to add the liveness check: %w", err)
+	}
+	return nil
+}
+
+// syncedInformer is the part of an informer addUserCacheReadiness needs.
+type syncedInformer interface {
+	HasSynced() bool
+}
+
+// addUserCacheReadiness makes /readyz answer only once the User cache has
+// synced. Until then TokenReview would report users that are not cached yet as
+// Pending, blocking their writes during a rollout. Liveness does not wait on
+// it: an API server outage must not restart every replica.
+func addUserCacheReadiness(mgr probeAdder, users syncedInformer) error {
+	check := func(*http.Request) error {
+		if !users.HasSynced() {
+			return errors.New("the User cache has not synced")
+		}
+		return nil
+	}
+	if err := mgr.AddReadyzCheck("user-cache", check); err != nil {
+		return fmt.Errorf("failed to add the User cache's readiness check: %w", err)
 	}
 	return nil
 }

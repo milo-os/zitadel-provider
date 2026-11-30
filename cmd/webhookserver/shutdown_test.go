@@ -22,7 +22,11 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"go.miloapis.com/auth-provider-zitadel/internal/config"
@@ -132,7 +136,15 @@ func startWebhookServer(t *testing.T, zitadelURL string) *webhookServer {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	registerEndpoints(ctx, server, logr.Discard(), config.NewWebhookServerConfig(), webhookDeps{introspector: introspector})
+	scheme := runtime.NewScheme()
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add iam scheme: %v", err)
+	}
+	users := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&iamv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "user-1"},
+		Status:     iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+	}).Build()
+	registerEndpoints(ctx, server, logr.Discard(), config.NewWebhookServerConfig(), webhookDeps{introspector: introspector, users: users})
 
 	s := &webhookServer{
 		addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
