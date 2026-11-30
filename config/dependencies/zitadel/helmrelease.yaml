@@ -30,7 +30,7 @@ spec:
   values:
     image:
       # renovate: datasource=docker depName=ghcr.io/zitadel/zitadel
-      tag: v4.20.6
+      tag: v4.20.7
 
     replicaCount: 1
 
