@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	sessionv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/session/v2"
 	userv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/user/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // fakeUserService stubs the gRPC UserServiceClient. Only the methods under
@@ -482,4 +485,97 @@ func TestListAuthMethodTypes(t *testing.T) {
 			t.Fatalf("expected wrapped boom error, got %v", err)
 		}
 	})
+}
+
+// fakeSessionService stubs the gRPC SessionServiceClient. Only ListSessions
+// is implemented; any other call panics via the embedded nil interface.
+type fakeSessionService struct {
+	sessionv2.SessionServiceClient
+	listSessions func(ctx context.Context, in *sessionv2.ListSessionsRequest, opts ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error)
+}
+
+func (f *fakeSessionService) ListSessions(ctx context.Context, in *sessionv2.ListSessionsRequest, opts ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
+	return f.listSessions(ctx, in, opts...)
+}
+
+func TestListSessionsPaginates(t *testing.T) {
+	const total = 2*listSessionsPageSize + 7
+	var requests []*sessionv2.ListSessionsRequest
+	fake := &fakeSessionService{listSessions: func(_ context.Context, in *sessionv2.ListSessionsRequest, _ ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
+		requests = append(requests, in)
+		var page []*sessionv2.Session
+		for i := in.GetQuery().GetOffset(); i < in.GetQuery().GetOffset()+uint64(in.GetQuery().GetLimit()) && i < total; i++ {
+			page = append(page, &sessionv2.Session{Id: fmt.Sprintf("s-%d", i)})
+		}
+		return &sessionv2.ListSessionsResponse{Sessions: page}, nil
+	}}
+	c := &SDKClient{sess: fake}
+
+	got, err := c.ListSessions(context.Background(), "u-1")
+	if err != nil {
+		t.Fatalf("ListSessions() error: %v", err)
+	}
+	if len(got) != total {
+		t.Fatalf("got %d sessions, want %d", len(got), total)
+	}
+	if len(requests) != 3 {
+		t.Fatalf("got %d requests, want 3", len(requests))
+	}
+	for i, req := range requests {
+		q := req.GetQuery()
+		if q.GetOffset() != uint64(i*listSessionsPageSize) || q.GetLimit() != listSessionsPageSize || q.GetAsc() {
+			t.Errorf("request %d query = %+v, want offset=%d limit=%d desc", i, q, i*listSessionsPageSize, listSessionsPageSize)
+		}
+		if req.GetSortingColumn() != sessionv2.SessionFieldName_SESSION_FIELD_NAME_CREATION_DATE {
+			t.Errorf("request %d sorting column = %v, want creation date", i, req.GetSortingColumn())
+		}
+		if uid := req.GetQueries()[0].GetUserIdQuery().GetId(); uid != "u-1" {
+			t.Errorf("request %d user query = %q, want u-1", i, uid)
+		}
+	}
+	if got[0].ID != "s-0" || got[total-1].ID != fmt.Sprintf("s-%d", total-1) {
+		t.Errorf("unexpected order: first=%q last=%q", got[0].ID, got[total-1].ID)
+	}
+}
+
+func TestListSessionsExactPageMakesOneMoreCall(t *testing.T) {
+	calls := 0
+	fake := &fakeSessionService{listSessions: func(_ context.Context, in *sessionv2.ListSessionsRequest, _ ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
+		calls++
+		if in.GetQuery().GetOffset() > 0 {
+			return &sessionv2.ListSessionsResponse{}, nil
+		}
+		page := make([]*sessionv2.Session, listSessionsPageSize)
+		for i := range page {
+			page[i] = &sessionv2.Session{Id: fmt.Sprintf("s-%d", i)}
+		}
+		return &sessionv2.ListSessionsResponse{Sessions: page}, nil
+	}}
+	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1")
+	if err != nil {
+		t.Fatalf("ListSessions() error: %v", err)
+	}
+	if len(got) != listSessionsPageSize || calls != 2 {
+		t.Fatalf("got %d sessions in %d calls, want %d in 2", len(got), calls, listSessionsPageSize)
+	}
+}
+
+func TestListSessionsPropagatesError(t *testing.T) {
+	fake := &fakeSessionService{listSessions: func(context.Context, *sessionv2.ListSessionsRequest, ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
+		return nil, status.Error(codes.Unavailable, "down")
+	}}
+	if _, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("err = %v, want Unavailable", err)
+	}
+}
+
+func TestMapZitadelSessionExpiration(t *testing.T) {
+	exp := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	c := &SDKClient{}
+	if got := c.mapZitadelSession(&sessionv2.Session{Id: "a", ExpirationDate: timestamppb.New(exp)}); got.ExpiresAt == nil || !got.ExpiresAt.Equal(exp) {
+		t.Errorf("ExpiresAt = %v, want %v", got.ExpiresAt, exp)
+	}
+	if got := c.mapZitadelSession(&sessionv2.Session{Id: "b"}); got.ExpiresAt != nil {
+		t.Errorf("ExpiresAt = %v, want nil", got.ExpiresAt)
+	}
 }
