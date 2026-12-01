@@ -4,7 +4,9 @@ metadata:
   name: serviceaccount-project-suspension
 spec:
   # A project suspension must override every decision the customer makes about
-  # a ServiceAccount, and hand control back when it lifts.
+  # a ServiceAccount, and hand control back when it lifts. The controller
+  # compares the effective state with the machine user's actual state in
+  # Zitadel on every reconcile, and reports Ready only once they agree.
   #
   # Milo marks each ServiceAccount of a suspended project with a Suspended
   # condition and never touches spec.state. Milo is not running here, so the
@@ -19,11 +21,14 @@ spec:
   # 1. Before the suspension, each Zitadel user follows spec.state.
   # 2. Suspending the project deactivates all four, leaving spec.state alone.
   # 3. Nothing the customer does to spec.state reactivates them.
-  # 4. Lifting the suspension applies the customer's latest spec.state.
-  # 5. A new suspension deactivates them again, including the ones just reactivated.
+  # 4. A user reactivated directly in Zitadel during the suspension, while
+  #    status.state already says Inactive, is deactivated again.
+  # 5. Lifting the suspension applies the customer's latest spec.state.
+  # 6. Drift after the lift is corrected towards the customer's choice.
+  # 7. A new suspension deactivates them again, including the ones just reactivated.
   timeouts:
     assert: 60s
-    exec: 90s
+    exec: 120s
 
   steps:
   - name: before-suspension-follows-spec-state
@@ -38,6 +43,9 @@ spec:
               name: suspension-keeps-active
             status:
               state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -46,6 +54,9 @@ spec:
               name: suspension-keeps-inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -54,6 +65,9 @@ spec:
               name: suspension-enabled-during
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -62,54 +76,24 @@ spec:
               name: suspension-disabled-during
             status:
               state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - script:
           content: |
             set -e
-            zstate() {
-              uid=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o jsonpath='{.metadata.uid}')
-              curl -s -L --insecure -H 'Host: zitadel.zitadel-system.svc.cluster.local' -H 'Accept: application/json' \
-                -H "Authorization: Bearer $ZITADEL_TOKEN" "$ZITADEL_DOMAIN/v2/users/$uid" | jq -r '.user.state // empty'
-            }
-            # wait_for STATE NAME...: every Zitadel user reaches STATE within 30s.
-            wait_for() {
-              want=$1; shift
-              for name in "$@"; do
-                got=""
-                for i in $(seq 1 15); do
-                  got=$(zstate "$name")
-                  [ "$got" = "$want" ] && break
-                  sleep 2
-                done
-                [ "$got" = "$want" ] || { echo "ERROR: $name should be $want in Zitadel, got '$got'"; exit 1; }
-                echo "$name is $want in Zitadel"
-              done
-            }
-
+            . ./helpers.sh
             wait_for USER_STATE_ACTIVE suspension-keeps-active suspension-disabled-during
             wait_for USER_STATE_INACTIVE suspension-keeps-inactive suspension-enabled-during
-
   - name: suspension-deactivates-every-account
     try:
       - script:
           content: |
             set -e
-            # suspend NAME: add the Suspended condition Milo sets on a suspended
-            # project's ServiceAccounts, keeping the other conditions.
-            suspend() {
-              now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-              conds=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o json | jq -c --arg now "$now" '
-                [(.status.conditions // [])[] | select(.type != "Suspended")] + [{
-                  type: "Suspended", status: "True", reason: "ProjectSuspended",
-                  message: "Project \"single\" is suspended (e2e).", lastTransitionTime: $now
-                }]')
-              kubectl patch serviceaccounts.iam.miloapis.com "$1" --subresource=status --type=merge \
-                -p "{\"status\":{\"conditions\":$conds}}"
-            }
-
+            . ./helpers.sh
             for name in suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during; do
               suspend "$name"
             done
-
       # status.state reports what Zitadel holds; spec.state keeps the customer's choice.
       - assert:
           resource:
@@ -121,6 +105,9 @@ spec:
               state: Active
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -131,6 +118,9 @@ spec:
               state: Inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -141,6 +131,9 @@ spec:
               state: Inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -151,31 +144,15 @@ spec:
               state: Active
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - script:
           content: |
             set -e
-            zstate() {
-              uid=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o jsonpath='{.metadata.uid}')
-              curl -s -L --insecure -H 'Host: zitadel.zitadel-system.svc.cluster.local' -H 'Accept: application/json' \
-                -H "Authorization: Bearer $ZITADEL_TOKEN" "$ZITADEL_DOMAIN/v2/users/$uid" | jq -r '.user.state // empty'
-            }
-            wait_for() {
-              want=$1; shift
-              for name in "$@"; do
-                got=""
-                for i in $(seq 1 15); do
-                  got=$(zstate "$name")
-                  [ "$got" = "$want" ] && break
-                  sleep 2
-                done
-                [ "$got" = "$want" ] || { echo "ERROR: $name should be $want in Zitadel, got '$got'"; exit 1; }
-                echo "$name is $want in Zitadel"
-              done
-            }
-
+            . ./helpers.sh
             wait_for USER_STATE_INACTIVE \
               suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during
-
   - name: customer-changes-do-not-override-the-suspension
     try:
       # Try to bring an inactive account back.
@@ -230,7 +207,6 @@ spec:
               name: suspension-keeps-inactive
             spec:
               state: Inactive
-
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -241,6 +217,9 @@ spec:
               state: Active
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -251,6 +230,9 @@ spec:
               state: Inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -261,6 +243,9 @@ spec:
               state: Active
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -271,138 +256,181 @@ spec:
               state: Inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - script:
           content: |
             set -e
-            zstate() {
-              uid=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o jsonpath='{.metadata.uid}')
-              curl -s -L --insecure -H 'Host: zitadel.zitadel-system.svc.cluster.local' -H 'Accept: application/json' \
-                -H "Authorization: Bearer $ZITADEL_TOKEN" "$ZITADEL_DOMAIN/v2/users/$uid" | jq -r '.user.state // empty'
-            }
-            # holds STATE NAME...: every Zitadel user stays in STATE for 30s,
-            # long enough for the reconciles the spec changes started.
-            holds() {
-              want=$1; shift
-              for i in $(seq 1 15); do
-                for name in "$@"; do
-                  got=$(zstate "$name")
-                  [ "$got" = "$want" ] || { echo "ERROR: $name left $want in Zitadel during the suspension, got '$got'"; exit 1; }
-                done
-                sleep 2
-              done
-              echo "$* stayed $want in Zitadel"
-            }
-
-            holds USER_STATE_INACTIVE \
+            . ./helpers.sh
+            holds 30 USER_STATE_INACTIVE \
               suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during
+  - name: drift-during-the-suspension-is-deactivated-again
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            # status.state already says Inactive for both. Reactivate them in Zitadel
+            # behind the controller's back: a controller that compared with status.state
+            # would skip them and keep reporting Ready.
+            zitadel_set reactivate suspension-keeps-active
+            zitadel_set reactivate suspension-enabled-during
+            wait_for USER_STATE_ACTIVE suspension-keeps-active suspension-enabled-during
 
+            nudge suspension-keeps-active
+            nudge suspension-enabled-during
+            wait_for USER_STATE_INACTIVE suspension-keeps-active suspension-enabled-during
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            holds 10 USER_STATE_INACTIVE suspension-keeps-active suspension-enabled-during
   - name: lifting-the-suspension-applies-the-latest-customer-choice
     try:
       - script:
           content: |
             set -e
-            # lift NAME: remove the Suspended condition, as Milo does when the
-            # project's suspension lifts.
-            lift() {
-              conds=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o json | jq -c '
-                [(.status.conditions // [])[] | select(.type != "Suspended")]')
-              kubectl patch serviceaccounts.iam.miloapis.com "$1" --subresource=status --type=merge \
-                -p "{\"status\":{\"conditions\":$conds}}"
-            }
-
+            . ./helpers.sh
             for name in suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during; do
               lift "$name"
             done
-
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
             kind: ServiceAccount
             metadata:
               name: suspension-keeps-active
+            spec:
+              state: Active
             status:
               state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
             kind: ServiceAccount
             metadata:
               name: suspension-keeps-inactive
+            spec:
+              state: Inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
             kind: ServiceAccount
             metadata:
               name: suspension-enabled-during
+            spec:
+              state: Active
             status:
               state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
             kind: ServiceAccount
             metadata:
               name: suspension-disabled-during
+            spec:
+              state: Inactive
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - script:
           content: |
             set -e
-            zstate() {
-              uid=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o jsonpath='{.metadata.uid}')
-              curl -s -L --insecure -H 'Host: zitadel.zitadel-system.svc.cluster.local' -H 'Accept: application/json' \
-                -H "Authorization: Bearer $ZITADEL_TOKEN" "$ZITADEL_DOMAIN/v2/users/$uid" | jq -r '.user.state // empty'
-            }
-            wait_for() {
-              want=$1; shift
-              for name in "$@"; do
-                got=""
-                for i in $(seq 1 15); do
-                  got=$(zstate "$name")
-                  [ "$got" = "$want" ] && break
-                  sleep 2
-                done
-                [ "$got" = "$want" ] || { echo "ERROR: $name should be $want in Zitadel, got '$got'"; exit 1; }
-                echo "$name is $want in Zitadel"
-              done
-            }
-            holds() {
-              want=$1; shift
-              for i in $(seq 1 10); do
-                for name in "$@"; do
-                  got=$(zstate "$name")
-                  [ "$got" = "$want" ] || { echo "ERROR: $name left $want in Zitadel after the suspension lifted, got '$got'"; exit 1; }
-                done
-                sleep 2
-              done
-              echo "$* stayed $want in Zitadel"
-            }
-
+            . ./helpers.sh
             # The customer's Active choice, old or made during the suspension, is restored.
             wait_for USER_STATE_ACTIVE suspension-keeps-active suspension-enabled-during
             # The customer's Inactive choice, old or made during the suspension, is kept.
-            holds USER_STATE_INACTIVE suspension-keeps-inactive suspension-disabled-during
+            holds 20 USER_STATE_INACTIVE suspension-keeps-inactive suspension-disabled-during
+  - name: drift-after-the-lift-follows-the-customer-choice
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            # Push each account away from the customer's choice directly in Zitadel.
+            zitadel_set deactivate suspension-keeps-active
+            zitadel_set reactivate suspension-keeps-inactive
+            wait_for USER_STATE_INACTIVE suspension-keeps-active
+            wait_for USER_STATE_ACTIVE suspension-keeps-inactive
 
+            nudge suspension-keeps-active
+            nudge suspension-keeps-inactive
+            wait_for USER_STATE_ACTIVE suspension-keeps-active
+            wait_for USER_STATE_INACTIVE suspension-keeps-inactive
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
   - name: a-new-suspension-deactivates-again
     try:
       - script:
           content: |
             set -e
-            suspend() {
-              now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-              conds=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o json | jq -c --arg now "$now" '
-                [(.status.conditions // [])[] | select(.type != "Suspended")] + [{
-                  type: "Suspended", status: "True", reason: "ProjectSuspended",
-                  message: "Project \"single\" is suspended (e2e).", lastTransitionTime: $now
-                }]')
-              kubectl patch serviceaccounts.iam.miloapis.com "$1" --subresource=status --type=merge \
-                -p "{\"status\":{\"conditions\":$conds}}"
-            }
-
+            . ./helpers.sh
             suspend suspension-keeps-active
             suspend suspension-enabled-during
-
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -413,6 +441,9 @@ spec:
               state: Active
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - assert:
           resource:
             apiVersion: iam.miloapis.com/v1alpha1
@@ -423,26 +454,11 @@ spec:
               state: Active
             status:
               state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
       - script:
           content: |
             set -e
-            zstate() {
-              uid=$(kubectl get serviceaccounts.iam.miloapis.com "$1" -o jsonpath='{.metadata.uid}')
-              curl -s -L --insecure -H 'Host: zitadel.zitadel-system.svc.cluster.local' -H 'Accept: application/json' \
-                -H "Authorization: Bearer $ZITADEL_TOKEN" "$ZITADEL_DOMAIN/v2/users/$uid" | jq -r '.user.state // empty'
-            }
-            wait_for() {
-              want=$1; shift
-              for name in "$@"; do
-                got=""
-                for i in $(seq 1 15); do
-                  got=$(zstate "$name")
-                  [ "$got" = "$want" ] && break
-                  sleep 2
-                done
-                [ "$got" = "$want" ] || { echo "ERROR: $name should be $want in Zitadel, got '$got'"; exit 1; }
-                echo "$name is $want in Zitadel"
-              done
-            }
-
+            . ./helpers.sh
             wait_for USER_STATE_INACTIVE suspension-keeps-active suspension-enabled-during

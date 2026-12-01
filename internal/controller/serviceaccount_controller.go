@@ -137,6 +137,15 @@ func (r *ServiceAccountController) Reconcile(ctx context.Context, req mcreconcil
 	}
 
 	projectName := strings.TrimPrefix(string(req.ClusterName), "/")
+	return r.reconcileServiceAccount(ctx, cluster.GetClient(), projectName, serviceAccount)
+}
+
+// reconcileServiceAccount provisions the ServiceAccount's Zitadel machine user,
+// aligns its state with the effective state, and publishes the status. Ready is
+// True only once Zitadel holds the effective state.
+func (r *ServiceAccountController) reconcileServiceAccount(ctx context.Context, c client.Client, projectName string, serviceAccount *iammiloapiscomv1alpha1.ServiceAccount) (ctrl.Result, error) {
+	log := logf.FromContext(ctx).WithName("serviceaccount-reconciler")
+
 	orgID := pkgzitadel.OrgIDForProject(projectName)
 	log.V(2).Info("Checking if Zitadel organization exists", "orgID", orgID)
 	org, err := r.Zitadel.GetOrganization(ctx, orgID)
@@ -155,7 +164,7 @@ func (r *ServiceAccountController) Reconcile(ctx context.Context, req mcreconcil
 		log.Info("Successfully created Zitadel Organization", "orgID", orgID, "displayName", displayName)
 	}
 
-	saComputedEmail := r.computeEmailAddress(serviceAccount, req)
+	saComputedEmail := r.computeEmailAddress(serviceAccount, projectName)
 	userID := string(serviceAccount.GetUID())
 	log.Info("Checking if service account exists in Zitadel", "userID", userID, "orgID", orgID)
 
@@ -172,14 +181,20 @@ func (r *ServiceAccountController) Reconcile(ctx context.Context, req mcreconcil
 			log.Error(err, "Failed to create service account user in Zitadel", "userID", userID, "orgID", orgID)
 			return ctrl.Result{}, fmt.Errorf("add machine user in organization: %w", err)
 		}
-		user = &pkgzitadel.User{ID: createdUserID}
+		// Zitadel creates machine users active.
+		user = &pkgzitadel.User{ID: createdUserID, State: string(zitadel.UserStateActive)}
 		log.Info("Successfully created service account in Zitadel", "userID", userID, "orgID", orgID)
 	}
 
-	if serviceAccount.Status.State != effectiveServiceAccountState(serviceAccount) {
-		if err := r.updateServiceAccountState(ctx, orgID, serviceAccount, user.State); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to update service account state: %w", err)
+	// Compare with Zitadel's actual state on every reconcile, not with
+	// status.state: the two can drift, and status.state alone would then skip
+	// the change and still report Ready.
+	if err := r.alignZitadelState(ctx, orgID, serviceAccount, user.State); err != nil {
+		setServiceAccountNotReady(serviceAccount, err)
+		if statusErr := c.Status().Update(ctx, serviceAccount); statusErr != nil {
+			log.Error(statusErr, "Failed to report the ServiceAccount as not ready")
 		}
+		return ctrl.Result{}, fmt.Errorf("failed to update service account state: %w", err)
 	}
 
 	if serviceAccount.GetDeletionTimestamp() != nil {
@@ -191,7 +206,7 @@ func (r *ServiceAccountController) Reconcile(ctx context.Context, req mcreconcil
 	if err := setServiceAccountReadyStatus(serviceAccount, user, saComputedEmail); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := cluster.GetClient().Status().Update(ctx, serviceAccount); err != nil {
+	if err := c.Status().Update(ctx, serviceAccount); err != nil {
 		log.Error(err, "Failed to update ServiceAccount status")
 		return ctrl.Result{}, fmt.Errorf("failed to update ServiceAccount status: %w", err)
 	}
@@ -200,6 +215,8 @@ func (r *ServiceAccountController) Reconcile(ctx context.Context, req mcreconcil
 	return ctrl.Result{}, nil
 }
 
+// setServiceAccountReadyStatus publishes the status once Zitadel holds the
+// effective state.
 func setServiceAccountReadyStatus(serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, user *pkgzitadel.User, email string) error {
 	if user == nil || user.ID == "" {
 		return fmt.Errorf("authentication provider returned an empty service account client ID")
@@ -219,6 +236,17 @@ func setServiceAccountReadyStatus(serviceAccount *iammiloapiscomv1alpha1.Service
 	return nil
 }
 
+// setServiceAccountNotReady reports that Zitadel does not hold the effective
+// state. status.state is left as it was: it records what was last applied.
+func setServiceAccountNotReady(serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, err error) {
+	meta.SetStatusCondition(&serviceAccount.Status.Conditions, metav1.Condition{
+		Type:    "Ready",
+		Status:  metav1.ConditionFalse,
+		Reason:  "StateSyncFailed",
+		Message: fmt.Sprintf("Failed to move the Zitadel machine user to %s: %s", effectiveServiceAccountState(serviceAccount), err),
+	})
+}
+
 // effectiveServiceAccountState returns the state the Zitadel machine user must
 // be in: Inactive while the ServiceAccount's project is suspended, otherwise the
 // customer's spec.state.
@@ -233,59 +261,40 @@ func effectiveServiceAccountState(serviceAccount *iammiloapiscomv1alpha1.Service
 	return serviceAccount.Spec.State
 }
 
-// updateServiceAccountState moves the Zitadel machine user to the effective
-// state. zitadelState is the user's current state in Zitadel, empty for a user
-// created in this reconcile. A user already in the effective state is left
-// alone, so a reconcile retried after a failed status update does not ask
-// Zitadel to deactivate an inactive user, which it rejects.
-func (r *ServiceAccountController) updateServiceAccountState(ctx context.Context, orgID string, serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, zitadelState string) error {
+// alignZitadelState moves the Zitadel machine user to the effective state.
+// zitadelState is the user's actual state in Zitadel. A user already in the
+// effective state is left alone; any other state gets the call, and Zitadel's
+// refusal, if any, is returned.
+func (r *ServiceAccountController) alignZitadelState(ctx context.Context, orgID string, serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, zitadelState string) error {
 	log := logf.FromContext(ctx).WithName("serviceaccount-reconciler")
 
 	userID := string(serviceAccount.GetUID())
 	state := effectiveServiceAccountState(serviceAccount)
 	suspended := meta.IsStatusConditionTrue(serviceAccount.Status.Conditions, serviceAccountSuspendedCondition)
-	skipUpdate := false
-	var updateFnc func(ctx context.Context, orgID, userID string) error
 
+	var want zitadel.UserState
+	var updateFnc func(ctx context.Context, orgID, userID string) error
 	switch state {
 	case activeServiceAccountState:
-		switch {
-		case serviceAccount.Status.State == "":
-			log.Info("New Service Account. Zitadel default state is Active")
-			skipUpdate = true
-		case zitadelState == string(zitadel.UserStateActive):
-			log.Info("Service account is already active in Zitadel", "userID", userID, "orgID", orgID)
-			skipUpdate = true
-		}
-		if !skipUpdate {
-			log.Info("Reactivating service account", "userID", userID, "orgID", orgID)
-		}
-		updateFnc = r.Zitadel.ReactivateUser
-
+		want, updateFnc = zitadel.UserStateActive, r.Zitadel.ReactivateUser
 	case inactiveServiceAccountState:
-		if zitadelState == string(zitadel.UserStateInactive) {
-			log.Info("Service account is already inactive in Zitadel", "userID", userID, "orgID", orgID)
-			skipUpdate = true
-		} else {
-			log.Info("Deactivating service account", "userID", userID, "orgID", orgID, "projectSuspended", suspended)
-		}
-		updateFnc = r.Zitadel.DeactivateUser
-
+		want, updateFnc = zitadel.UserStateInactive, r.Zitadel.DeactivateUser
 	default:
 		log.Error(fmt.Errorf("invalid state: %s", state), "Invalid state")
 		return fmt.Errorf("invalid state: %s", state)
 	}
 
-	if !skipUpdate {
-		log.Info("Updating service account state", "userID", userID, "orgID", orgID)
-		err := updateFnc(ctx, orgID, userID)
-		if err != nil {
-			log.Error(err, "Failed to update service account on Zitadel", "userID", userID, "orgID", orgID)
-			return err
-		}
-		log.Info("Successfully updated service account", "userID", userID, "orgID", orgID)
+	if zitadelState == string(want) {
+		return nil
 	}
 
+	log.Info("Aligning service account state in Zitadel", "userID", userID, "orgID", orgID,
+		"zitadelState", zitadelState, "state", state, "projectSuspended", suspended)
+	if err := updateFnc(ctx, orgID, userID); err != nil {
+		log.Error(err, "Failed to update service account on Zitadel", "userID", userID, "orgID", orgID)
+		return err
+	}
+	log.Info("Successfully updated service account", "userID", userID, "orgID", orgID)
 	return nil
 }
 
@@ -308,7 +317,6 @@ func (r *ServiceAccountController) SetupWithManager(mgr mcmanager.Manager) error
 
 // computeEmailAddress computes the email address for a service account.
 // EmailAddress is {metadata.name}@{project-name}.{EmailAddressSuffix}
-func (r *ServiceAccountController) computeEmailAddress(serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, req mcreconcile.Request) string {
-	projectName := strings.TrimPrefix(string(req.ClusterName), "/")
+func (r *ServiceAccountController) computeEmailAddress(serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, projectName string) string {
 	return serviceAccount.GetName() + "@" + projectName + "." + r.EmailAddressSuffix
 }
