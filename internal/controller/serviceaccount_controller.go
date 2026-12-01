@@ -34,6 +34,7 @@ import (
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
+	"go.miloapis.com/auth-provider-zitadel/internal/zitadel"
 	pkgzitadel "go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 )
 
@@ -41,6 +42,12 @@ const (
 	serviceAccountFinalizerKey  = "iam.miloapis.com/serviceaccount"
 	inactiveServiceAccountState = "Inactive"
 	activeServiceAccountState   = "Active"
+
+	// serviceAccountSuspendedCondition is the condition Milo sets to True on
+	// every ServiceAccount in a suspended project, and removes when the
+	// suspension lifts. It mirrors iamv1alpha1.ServiceAccountSuspended, which
+	// Milo exports from v0.42.0.
+	serviceAccountSuspendedCondition = "Suspended"
 )
 
 // ServiceAccountController reconciles a ServiceAccount object
@@ -169,8 +176,8 @@ func (r *ServiceAccountController) Reconcile(ctx context.Context, req mcreconcil
 		log.Info("Successfully created service account in Zitadel", "userID", userID, "orgID", orgID)
 	}
 
-	if serviceAccount.Status.State != serviceAccount.Spec.State {
-		if err := r.updateServiceAccountState(ctx, orgID, serviceAccount); err != nil {
+	if serviceAccount.Status.State != effectiveServiceAccountState(serviceAccount) {
+		if err := r.updateServiceAccountState(ctx, orgID, serviceAccount, user.State); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to update service account state: %w", err)
 		}
 	}
@@ -200,7 +207,7 @@ func setServiceAccountReadyStatus(serviceAccount *iammiloapiscomv1alpha1.Service
 
 	serviceAccount.Status.ClientID = user.ID
 	serviceAccount.Status.Email = email
-	serviceAccount.Status.State = serviceAccount.Spec.State
+	serviceAccount.Status.State = effectiveServiceAccountState(serviceAccount)
 	serviceAccountCondition := metav1.Condition{
 		Type:               "Ready",
 		Status:             metav1.ConditionTrue,
@@ -212,29 +219,61 @@ func setServiceAccountReadyStatus(serviceAccount *iammiloapiscomv1alpha1.Service
 	return nil
 }
 
-func (r *ServiceAccountController) updateServiceAccountState(ctx context.Context, orgID string, serviceAccount *iammiloapiscomv1alpha1.ServiceAccount) error {
+// effectiveServiceAccountState returns the state the Zitadel machine user must
+// be in: Inactive while the ServiceAccount's project is suspended, otherwise the
+// customer's spec.state.
+//
+// status.state records this effective state once it is applied in Zitadel, not
+// spec.state. So lifting a suspension reactivates only an account whose
+// spec.state is Active, and leaves one the customer set to Inactive alone.
+func effectiveServiceAccountState(serviceAccount *iammiloapiscomv1alpha1.ServiceAccount) string {
+	if meta.IsStatusConditionTrue(serviceAccount.Status.Conditions, serviceAccountSuspendedCondition) {
+		return inactiveServiceAccountState
+	}
+	return serviceAccount.Spec.State
+}
+
+// updateServiceAccountState moves the Zitadel machine user to the effective
+// state. zitadelState is the user's current state in Zitadel, empty for a user
+// created in this reconcile. A user already in the effective state is left
+// alone, so a reconcile retried after a failed status update does not ask
+// Zitadel to deactivate an inactive user, which it rejects.
+func (r *ServiceAccountController) updateServiceAccountState(ctx context.Context, orgID string, serviceAccount *iammiloapiscomv1alpha1.ServiceAccount, zitadelState string) error {
 	log := logf.FromContext(ctx).WithName("serviceaccount-reconciler")
 
 	userID := string(serviceAccount.GetUID())
+	state := effectiveServiceAccountState(serviceAccount)
+	suspended := meta.IsStatusConditionTrue(serviceAccount.Status.Conditions, serviceAccountSuspendedCondition)
 	skipUpdate := false
 	var updateFnc func(ctx context.Context, orgID, userID string) error
 
-	switch serviceAccount.Spec.State {
+	switch state {
 	case activeServiceAccountState:
-		if serviceAccount.Status.State == "" {
+		switch {
+		case serviceAccount.Status.State == "":
 			log.Info("New Service Account. Zitadel default state is Active")
 			skipUpdate = true
+		case zitadelState == string(zitadel.UserStateActive):
+			log.Info("Service account is already active in Zitadel", "userID", userID, "orgID", orgID)
+			skipUpdate = true
 		}
-		log.Info("Reactivating service account", "userID", userID, "orgID", orgID)
+		if !skipUpdate {
+			log.Info("Reactivating service account", "userID", userID, "orgID", orgID)
+		}
 		updateFnc = r.Zitadel.ReactivateUser
 
 	case inactiveServiceAccountState:
-		log.Info("Deactivating service account", "userID", userID, "orgID", orgID)
+		if zitadelState == string(zitadel.UserStateInactive) {
+			log.Info("Service account is already inactive in Zitadel", "userID", userID, "orgID", orgID)
+			skipUpdate = true
+		} else {
+			log.Info("Deactivating service account", "userID", userID, "orgID", orgID, "projectSuspended", suspended)
+		}
 		updateFnc = r.Zitadel.DeactivateUser
 
 	default:
-		log.Error(fmt.Errorf("invalid state: %s", serviceAccount.Spec.State), "Invalid state")
-		return fmt.Errorf("invalid state: %s", serviceAccount.Spec.State)
+		log.Error(fmt.Errorf("invalid state: %s", state), "Invalid state")
+		return fmt.Errorf("invalid state: %s", state)
 	}
 
 	if !skipUpdate {
