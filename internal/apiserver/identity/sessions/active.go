@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/selection"
 
 	"go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 )
@@ -19,20 +20,27 @@ const (
 )
 
 // activeOnlyRequested reports whether the selector carries
-// status.active=true. Any other value for status.active is an error; a
-// selector without it means "no filter".
+// status.active=true. A selector without status.active means "no filter".
+// Any other requirement on status.active (another value, or the != operator)
+// is an error, so callers never get the unfiltered list by mistake.
 func activeOnlyRequested(selector fields.Selector) (bool, error) {
 	if selector == nil || selector.Empty() {
 		return false, nil
 	}
-	v, found := selector.RequiresExactMatch(activeFieldSelector)
-	if !found {
-		return false, nil
+	activeOnly := false
+	for _, req := range selector.Requirements() {
+		if req.Field != activeFieldSelector {
+			continue
+		}
+		if req.Operator != selection.Equals && req.Operator != selection.DoubleEquals {
+			return false, fmt.Errorf("unsupported operator %q for field selector %s: only \"=\" is supported", req.Operator, activeFieldSelector)
+		}
+		if req.Value != "true" {
+			return false, fmt.Errorf("unsupported value %q for field selector %s: only \"true\" is supported", req.Value, activeFieldSelector)
+		}
+		activeOnly = true
 	}
-	if v != "true" {
-		return false, fmt.Errorf("unsupported value %q for field selector %s: only \"true\" is supported", v, activeFieldSelector)
-	}
-	return true, nil
+	return activeOnly, nil
 }
 
 // isSessionActive applies the active rule:

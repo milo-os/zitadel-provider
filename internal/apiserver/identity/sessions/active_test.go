@@ -69,6 +69,10 @@ func TestActiveOnlyRequested(t *testing.T) {
 		{"active with userUID", "status.userUID=u-2,status.active=true", true, false},
 		{"active false rejected", "status.active=false", false, true},
 		{"active garbage rejected", "status.active=yes", false, true},
+		{"double equals true", "status.active==true", true, false},
+		{"not-equals true rejected", "status.active!=true", false, true},
+		{"not-equals false rejected", "status.active!=false", false, true},
+		{"not-equals with userUID rejected", "status.userUID=u-2,status.active!=true", false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -192,12 +196,43 @@ func TestListActiveSelectorHonorsIdleWindow(t *testing.T) {
 	}
 }
 
-func TestListRejectsUnsupportedActiveValue(t *testing.T) {
-	r := &REST{Z: &fakeZitadel{}, Now: func() time.Time { return testNow }}
-	ctx := request.WithUser(context.Background(), &user.DefaultInfo{UID: "u-1"})
-	sel := fields.OneTermEqualSelector("status.active", "false")
-	_, err := r.List(ctx, &metainternal.ListOptions{FieldSelector: sel})
-	if !apierrors.IsBadRequest(err) {
-		t.Fatalf("err = %v, want BadRequest", err)
+func TestListRejectsUnsupportedActiveSelector(t *testing.T) {
+	for _, selector := range []string{
+		"status.active=false",
+		"status.active!=true",
+		"status.active!=false",
+		"status.userUID=u-2,status.active!=true",
+	} {
+		t.Run(selector, func(t *testing.T) {
+			z := &fakeZitadel{sessions: fixtureSessions()}
+			r := &REST{Z: z, MiloSAR: allowSAR{}, Now: func() time.Time { return testNow }}
+			ctx := request.WithUser(context.Background(), &user.DefaultInfo{UID: "u-1"})
+			sel, err := fields.ParseSelector(selector)
+			if err != nil {
+				t.Fatalf("parse selector: %v", err)
+			}
+			_, err = r.List(ctx, &metainternal.ListOptions{FieldSelector: sel})
+			if !apierrors.IsBadRequest(err) {
+				t.Fatalf("err = %v, want BadRequest", err)
+			}
+			if z.listedUser != "" {
+				t.Errorf("Zitadel was queried for %q; a rejected selector must not reach it", z.listedUser)
+			}
+		})
+	}
+}
+
+func TestListWithoutSelectorReturnsFullAuditList(t *testing.T) {
+	z := &fakeZitadel{sessions: fixtureSessions()}
+	r := &REST{Z: z, Now: func() time.Time { return testNow }}
+	for _, opts := range []*metainternal.ListOptions{nil, {}} {
+		ctx := request.WithUser(context.Background(), &user.DefaultInfo{UID: "u-1"})
+		obj, err := r.List(ctx, opts)
+		if err != nil {
+			t.Fatalf("List(%v) error: %v", opts, err)
+		}
+		if n := len(obj.(*milov1alpha1.SessionList).Items); n != len(fixtureSessions()) {
+			t.Errorf("List(%v) returned %d sessions, want all %d", opts, n, len(fixtureSessions()))
+		}
 	}
 }
