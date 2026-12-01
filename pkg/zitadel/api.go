@@ -28,7 +28,10 @@ type Session struct {
 	FingerprintID string
 	CreatedAt     time.Time
 	LastUpdated   *time.Time
-	UserAgent     string
+	// ExpiresAt is the session's expirationDate in Zitadel; nil when the
+	// session was created without a lifetime.
+	ExpiresAt *time.Time
+	UserAgent string
 	// Metadata is the arbitrary key/value bag Zitadel exposes on a session.
 	// Today it carries the MaxMind device-tracking token (key
 	// "maxmind/tracking-token"); the apiserver mirrors selected entries onto
