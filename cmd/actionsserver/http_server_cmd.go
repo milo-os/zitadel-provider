@@ -8,13 +8,14 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/cobra"
-	"github.com/zitadel/zitadel/pkg/actions"
+	"github.com/zitadel/zitadel-go/v3/pkg/actions"
 	"go.miloapis.com/auth-provider-zitadel/internal/config"
 	"go.miloapis.com/auth-provider-zitadel/internal/httpactionsserver"
 	"go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 	signature "go.miloapis.com/auth-provider-zitadel/pkg/zitadel-actions/signature"
 	iamiamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/clientcmd"
@@ -63,6 +64,8 @@ If a TLS certificate and key are provided, the server will start in HTTPS mode. 
 			scheme := runtime.NewScheme()
 			utilruntime.Must(iamiamv1alpha1.AddToScheme(scheme))
 			utilruntime.Must(notificationv1alpha1.AddToScheme(scheme))
+			// core/v1 Events record user lifecycle activity (signup, passkeys).
+			utilruntime.Must(corev1.AddToScheme(scheme))
 			log.V(1).Info("Successfully built Kubernetes scheme")
 
 			log.Info("Creating Kubernetes client")
@@ -128,6 +131,7 @@ If a TLS certificate and key are provided, the server will start in HTTPS mode. 
 
 	// Server flags
 	cmd.Flags().StringVar(&cfg.Addr, "addr", cfg.Addr, "The address the HTTP server binds to (e.g. :8080)")
+	cmd.Flags().StringVar(&cfg.HealthProbeAddr, "health-probe-bind-address", cfg.HealthProbeAddr, "The address the /healthz liveness endpoint binds to, apart from --addr so the kubelet can reach it (empty or 0 disables it)")
 	cmd.Flags().StringVar(&cfg.CertFile, "cert-file", cfg.CertFile, "Path to the TLS certificate file (optional)")
 	cmd.Flags().StringVar(&cfg.KeyFile, "key-file", cfg.KeyFile, "Path to the TLS private key file (optional)")
 	cmd.Flags().BoolVar(&cfg.DisableHTTP2, "disable-http2", cfg.DisableHTTP2, "Disable HTTP/2 when serving with TLS (forces http/1.1)")

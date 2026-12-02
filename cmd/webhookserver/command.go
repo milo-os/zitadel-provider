@@ -1,16 +1,23 @@
 package webhookserver
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/spf13/cobra"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	k8sconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -31,7 +38,7 @@ func NewAuthenticationWebhookServerCommand(globalConfig *config.GlobalConfig) *c
 		Use:   "authn-webhook",
 		Short: "Runs the User Authentication TokenReview webhook server",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runWebhookServer(cmd, cfg)
+			return runWebhookServer(cfg)
 		},
 	}
 
@@ -54,8 +61,10 @@ func NewAuthenticationWebhookServerCommand(globalConfig *config.GlobalConfig) *c
 	cmd.Flags().DurationVar(&cfg.JwtExpiration, "jwt-expiration", time.Hour, "JWT token expiration duration (e.g., 1h, 30m, 2h30m)")
 	cmd.Flags().DurationVar(&cfg.JwtRefreshBefore, "jwt-refresh-before", 5*time.Minute, "Leeway before JWT expiry to consider cache invalid and force refresh (e.g., 5m)")
 
-	// Metrics flags.
+	// Metrics and probe flags.
 	cmd.Flags().StringVar(&cfg.MetricsBindAddress, "metrics-bind-address", ":8080", "address the metrics endpoint binds to")
+	cmd.Flags().StringVar(&cfg.HealthProbeBindAddress, "health-probe-bind-address", ":8081",
+		"address the probe endpoint binds to; /readyz answers once the webhook server serves, /healthz while the process runs")
 
 	// Email verification flags.
 	cmd.Flags().StringVar(&cfg.EmailVerificationTemplate, "email-verification-template", cfg.EmailVerificationTemplate,
@@ -128,10 +137,14 @@ func unpinnedCallerWarning(cfg *config.WebhookServerConfig) string {
 		"set --mail-webhook-allowed-client-names to pin the caller"
 }
 
-func runWebhookServer(cmd *cobra.Command, cfg *config.WebhookServerConfig) error {
+func runWebhookServer(cfg *config.WebhookServerConfig) error {
 	if err := validateWebhookConfig(cfg); err != nil {
 		return err
 	}
+
+	// SIGTERM cancels ctx, so the manager stops the webhook server gracefully:
+	// it answers the requests in flight and closes its connections before it exits.
+	ctx := ctrl.SetupSignalHandler()
 
 	logf.SetLogger(zap.New(zap.JSONEncoder()))
 	log := logf.Log.WithName("authentication-webhook")
@@ -172,33 +185,15 @@ func runWebhookServer(cmd *cobra.Command, cfg *config.WebhookServerConfig) error
 		return fmt.Errorf("failed to get rest config: %w", err)
 	}
 
-	runtimeScheme := runtime.NewScheme()
-	if err := authenticationv1.AddToScheme(runtimeScheme); err != nil {
-		return fmt.Errorf("failed to add authenticationv1 scheme: %w", err)
-	}
-	if err := iamv1alpha1.AddToScheme(runtimeScheme); err != nil {
-		return fmt.Errorf("failed to add iam scheme: %w", err)
-	}
-	if err := notificationv1alpha1.AddToScheme(runtimeScheme); err != nil {
-		return fmt.Errorf("failed to add notification scheme: %w", err)
+	runtimeScheme, err := newScheme()
+	if err != nil {
+		return err
 	}
 
 	log.Info("Creating manager")
-	mgr, err := manager.New(restConfig, manager.Options{
-		Scheme: runtimeScheme,
-		Metrics: server.Options{
-			BindAddress: cfg.MetricsBindAddress,
-		},
-		WebhookServer: ctrlwebhook.NewServer(ctrlwebhook.Options{
-			CertDir:      cfg.CertDir,
-			CertName:     cfg.CertFile,
-			KeyName:      cfg.KeyFile,
-			ClientCAName: cfg.ClientCAFile,
-			Port:         cfg.WebhookPort,
-		}),
-	})
+	mgr, err := newManager(restConfig, cfg, runtimeScheme)
 	if err != nil {
-		return fmt.Errorf("failed to create manager: %w", err)
+		return err
 	}
 
 	// Uncached client, shared by both mail endpoints: each reads a single User per
@@ -212,16 +207,144 @@ func runWebhookServer(cmd *cobra.Command, cfg *config.WebhookServerConfig) error
 		}
 	}
 
+	// Start the User informer with the manager, and hold the pod out of the
+	// Service until it has synced, so the first TokenReviews do not wait on a
+	// full list of Users or report every user as Pending.
+	userInformer, err := mgr.GetCache().GetInformer(ctx, &iamv1alpha1.User{})
+	if err != nil {
+		return fmt.Errorf("failed to create the User informer: %w", err)
+	}
+	if err := addUserCacheReadiness(mgr, userInformer); err != nil {
+		return err
+	}
+
 	log.Info("Setting up webhook server")
 	hookServer := mgr.GetWebhookServer()
 
-	registerEndpoints(cmd.Context(), hookServer, log, cfg, webhookDeps{
+	registerEndpoints(ctx, hookServer, log, cfg, webhookDeps{
 		introspector:   introspector,
+		users:          mgr.GetClient(),
 		directClient:   directClient,
 		allowedClients: allowedClients,
 		newMinter:      newRecoveryMinter,
 	})
 
 	log.Info("Starting manager")
-	return mgr.Start(cmd.Context())
+	return mgr.Start(ctx)
+}
+
+// newScheme returns the scheme of the types the webhook reads and writes.
+func newScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := authenticationv1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("failed to add authenticationv1 scheme: %w", err)
+	}
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("failed to add iam scheme: %w", err)
+	}
+	if err := notificationv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("failed to add notification scheme: %w", err)
+	}
+	return scheme, nil
+}
+
+// newManager returns the manager, whose /readyz answers only once the webhook
+// server accepts TLS and whose /healthz answers while the process runs.
+func newManager(restConfig *rest.Config, cfg *config.WebhookServerConfig, scheme *runtime.Scheme) (manager.Manager, error) {
+	mgr, err := manager.New(restConfig, managerOptions(cfg, scheme))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create manager: %w", err)
+	}
+	if err := addProbes(mgr, mgr.GetWebhookServer()); err != nil {
+		return nil, err
+	}
+	return mgr, nil
+}
+
+// managerOptions returns the manager's options: the scheme, the metrics and
+// probe endpoints, and the TLS webhook server.
+func managerOptions(cfg *config.WebhookServerConfig, scheme *runtime.Scheme) manager.Options {
+	return manager.Options{
+		Scheme: scheme,
+		// The cache holds every User, for TokenReview, so it keeps only what
+		// TokenReview reads.
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&iamv1alpha1.User{}: {Transform: slimUser},
+			},
+		},
+		Metrics: server.Options{
+			BindAddress: cfg.MetricsBindAddress,
+		},
+		HealthProbeBindAddress: cfg.HealthProbeBindAddress,
+		WebhookServer: ctrlwebhook.NewServer(ctrlwebhook.Options{
+			CertDir:      cfg.CertDir,
+			CertName:     cfg.CertFile,
+			KeyName:      cfg.KeyFile,
+			ClientCAName: cfg.ClientCAFile,
+			Port:         cfg.WebhookPort,
+		}),
+	}
+}
+
+// slimUser reduces a cached User to its name, resource version and platform
+// access state, the only fields TokenReview reads. Every User is cached, so
+// this keeps the webhook's memory small however many users there are.
+func slimUser(obj any) (any, error) {
+	user, ok := obj.(*iamv1alpha1.User)
+	if !ok {
+		return obj, nil
+	}
+	return &iamv1alpha1.User{
+		TypeMeta: user.TypeMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            user.Name,
+			UID:             user.UID,
+			ResourceVersion: user.ResourceVersion,
+		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: user.Status.PlatformAccess},
+	}, nil
+}
+
+// probeAdder is the part of the manager addProbes needs.
+type probeAdder interface {
+	AddReadyzCheck(name string, check healthz.Checker) error
+	AddHealthzCheck(name string, check healthz.Checker) error
+}
+
+// addProbes makes /readyz answer only once the webhook server accepts TLS, and
+// /healthz answer while the process serves HTTP. Milo's API server sends every
+// token check to this Service, so a pod that is ready before it listens fails
+// those checks during a rollout. Liveness checks no dependency: a Zitadel or
+// API server outage must not restart every replica.
+func addProbes(mgr probeAdder, hookServer ctrlwebhook.Server) error {
+	if err := mgr.AddReadyzCheck("webhook", hookServer.StartedChecker()); err != nil {
+		return fmt.Errorf("failed to add the webhook server's readiness check: %w", err)
+	}
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("failed to add the liveness check: %w", err)
+	}
+	return nil
+}
+
+// syncedInformer is the part of an informer addUserCacheReadiness needs.
+type syncedInformer interface {
+	HasSynced() bool
+}
+
+// addUserCacheReadiness makes /readyz answer only once the User cache has
+// synced. Until then TokenReview would report users that are not cached yet as
+// Pending, blocking their writes during a rollout. Liveness does not wait on
+// it: an API server outage must not restart every replica.
+func addUserCacheReadiness(mgr probeAdder, users syncedInformer) error {
+	check := func(*http.Request) error {
+		if !users.HasSynced() {
+			return errors.New("the User cache has not synced")
+		}
+		return nil
+	}
+	if err := mgr.AddReadyzCheck("user-cache", check); err != nil {
+		return fmt.Errorf("failed to add the User cache's readiness check: %w", err)
+	}
+	return nil
 }

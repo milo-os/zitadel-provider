@@ -29,6 +29,26 @@ func TestSessionAnnotations(t *testing.T) {
 			},
 		},
 		{
+			name: "reCAPTCHA score is surfaced alongside the tracking token",
+			in: map[string]string{
+				"maxmind/tracking-token": "tok-abc",
+				"recaptcha/score":        "0.9",
+			},
+			want: map[string]string{
+				"iam.miloapis.com/maxmind-tracking-token": "tok-abc",
+				"iam.miloapis.com/recaptcha-score":        "0.9",
+			},
+		},
+		{
+			name: "a zero reCAPTCHA score is kept",
+			in: map[string]string{
+				"recaptcha/score": "0",
+			},
+			want: map[string]string{
+				"iam.miloapis.com/recaptcha-score": "0",
+			},
+		},
+		{
 			name: "empty values are dropped",
 			in: map[string]string{
 				"maxmind/tracking-token": "",

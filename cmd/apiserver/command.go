@@ -73,6 +73,8 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 		accountRecoveryCooldown        time.Duration
 		accountRecoveryMaxPerHour      int
 		notificationNamespace          string
+		// Sessions
+		sessionIdleWindow time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -223,7 +225,7 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 			}
 
 			storage := map[string]rest.Storage{
-				"sessions":       &registrysessions.REST{Z: zc, MiloSAR: miloSAR},
+				"sessions":       &registrysessions.REST{Z: zc, MiloSAR: miloSAR, IdleWindow: sessionIdleWindow},
 				"useridentities": &registryuseridentities.REST{Z: zc, MiloSAR: miloSAR},
 				"passkeys":       &registrypasskeys.REST{Z: zc, MiloSAR: miloSAR},
 				"serviceaccountkeys": &registryserviceaccountkeys.REST{
@@ -241,7 +243,9 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 			}
 
 			log.Info("API server is starting")
-			return srv.PrepareRun().RunWithContext(cmd.Context())
+			// cmd.Context() is never cancelled, so SIGTERM would kill the server
+			// at once; this context lets it stop gracefully instead.
+			return srv.PrepareRun().RunWithContext(genericserver.SetupSignalContext())
 		},
 	}
 
@@ -255,6 +259,8 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 	cmd.Flags().StringSliceVar(&requestHeaderGroupHeaders, "requestheader-group-headers", nil, "Header names to determine user groups")
 	cmd.Flags().StringSliceVar(&requestHeaderUIDHeaders, "requestheader-uid-headers", nil, "Header names to determine user UID")
 	cmd.Flags().StringSliceVar(&requestHeaderExtraHeadersPref, "requestheader-extra-headers-prefix", nil, "Header name prefixes to determine user extra info")
+	cmd.Flags().DurationVar(&sessionIdleWindow, "session-idle-window", registrysessions.DefaultSessionIdleWindow,
+		"How long a session without an expiration date counts as active after its last change. Applies to session lists filtered with status.active=true.")
 	cmd.Flags().StringVar(&zitadelIssuer, "zitadel-issuer", "", "Zitadel issuer URL")
 	cmd.Flags().StringVar(&zitadelAPI, "zitadel-api", "", "Zitadel API base URL")
 	cmd.Flags().StringVar(&zitadelKeyPath, "zitadel-key", "", "Path to Zitadel machine account key")
