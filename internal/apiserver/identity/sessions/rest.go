@@ -75,6 +75,10 @@ var sessionsGR = schema.GroupResource{Group: milov1alpha1.SchemeGroupVersion.Gro
 // to be visible to platform consumers (e.g. the fraud service).
 var metadataAnnotationKeys = map[string]string{
 	"maxmind/tracking-token": "iam.miloapis.com/maxmind-tracking-token",
+	// recaptcha/score is the reCAPTCHA v3 score auth-ui verified when the
+	// user signed up, as a decimal string ("0" for a missing or invalid
+	// token). The fraud service reads it as a risk signal.
+	"recaptcha/score": "iam.miloapis.com/recaptcha-score",
 }
 
 // sessionAnnotations builds the ObjectMeta.Annotations for a milo Session
