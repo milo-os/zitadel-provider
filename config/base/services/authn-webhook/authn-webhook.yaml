@@ -39,6 +39,7 @@ spec:
             - --zitadel-service-account-key=$(ZITADEL_SERVICE_ACCOUNT_KEY_PATH)
             - --jwt-expiration=$(JWT_EXPIRATION)
             - --metrics-bind-address=$(METRICS_BIND_ADDRESS)
+            - --health-probe-bind-address=$(HEALTH_PROBE_BIND_ADDRESS)
             - --client-ca-file=$(CLIENT_CA_FILE)
             - --mail-webhook-allowed-client-names=$(MAIL_WEBHOOK_ALLOWED_CLIENT_NAMES)
             - --email-verification-template=$(EMAIL_VERIFICATION_TEMPLATE)
@@ -72,6 +73,8 @@ spec:
               value: "1h"
             - name: METRICS_BIND_ADDRESS
               value: ":8443"
+            - name: HEALTH_PROBE_BIND_ADDRESS
+              value: ":8081"
             # Empty leaves the verification endpoint unregistered; an overlay opts in.
             - name: EMAIL_VERIFICATION_TEMPLATE
               value: ""
@@ -115,6 +118,34 @@ spec:
             - containerPort: 8090
               name: webhook
               protocol: TCP
+            - containerPort: 8081
+              name: health
+              protocol: TCP
+          # Ready only once the webhook server accepts TLS: Milo's API server sends
+          # every token check to this Service, including during a rollout.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          # Restarts only a process that stops serving HTTP; checks no dependency, so
+          # a Zitadel or API server outage restarts nothing.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # The pod keeps listening here until its endpoint is gone from the Service, so new
+          # connections move to another pod before SIGTERM. A kept-alive connection does not
+          # move: on SIGTERM the server answers its checks in flight, then closes it.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -129,6 +160,9 @@ spec:
               cpu: 10m
               memory: 64Mi
 
+      serviceAccountName: authn-webhook
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 10
+      # The budget before SIGKILL: the 5 s preStop, one request (bounded at 10 s in the
+      # server), about 1 s to close an HTTP/2 connection, and a margin.
+      terminationGracePeriodSeconds: 20
       volumes: []

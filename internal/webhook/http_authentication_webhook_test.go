@@ -2,18 +2,26 @@ package webhook
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
 
+	iammiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"go.miloapis.com/auth-provider-zitadel/pkg/token"
 )
@@ -71,7 +79,7 @@ func generateCredentialsFile(t *testing.T) string {
 // buildTestHandler returns the HTTP handler under test along with the
 // underlying introspection test server so that the caller can control the
 // server's behaviour.
-func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]any) (http.Handler, *httptest.Server) {
+func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]any, users client.Reader) (http.Handler, *httptest.Server) {
 	t.Helper()
 
 	// Create a fake Zitadel introspection endpoint.
@@ -92,8 +100,27 @@ func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]
 		t.Fatalf("create introspector: %v", err)
 	}
 
-	handler := NewAuthenticationWebhookV1(introspector)
+	handler := NewAuthenticationWebhookV1(introspector, users)
 	return handler, introspectionSrv
+}
+
+// newUser returns a Milo User named after a Zitadel user ID, with the given
+// platform access state.
+func newUser(name string, platformAccess iammiloapiscomv1alpha1.PlatformAccessState) *iammiloapiscomv1alpha1.User {
+	return &iammiloapiscomv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status:     iammiloapiscomv1alpha1.UserStatus{PlatformAccess: platformAccess},
+	}
+}
+
+// newUserReader returns a client holding the given Users.
+func newUserReader(t *testing.T, users ...client.Object) client.WithWatch {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := iammiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add iam scheme: %v", err)
+	}
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(users...).Build()
 }
 
 // ptr returns a pointer to v, so table entries can express the difference
@@ -124,6 +151,8 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 		// Absence is not a don't-care: downstream policy admits on a missing
 		// key, so these expectations pin the security-relevant behaviour.
 		expectEmailVerified *string
+		// userLookupFails makes every User read fail with a server error.
+		userLookupFails bool
 	}{
 		{
 			name:           "method not allowed",
@@ -221,6 +250,113 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			expectEmailVerified:        ptr("false"),
 		},
 		{
+			name:                       "pending user is authenticated as Pending",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "pending-user", "email": "pending@example.com", "email_verified": true},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Pending",
+			expectEmailVerified:        ptr("true"),
+		},
+		{
+			name:                       "rejected user is authenticated as Rejected",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "rejected-user", "email": "rejected@example.com", "email_verified": true},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Rejected",
+			expectEmailVerified:        ptr("true"),
+		},
+		{
+			// Milo has not copied the PlatformAccess state yet.
+			name:                       "user without a platform access state is Pending",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "unreconciled-user", "email": "new@example.com", "email_verified": true},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Pending",
+			expectEmailVerified:        ptr("true"),
+		},
+		{
+			// No User means a machine, or a human not provisioned yet; the
+			// email claim cannot tell them apart, so both are Approved, as
+			// before platform access was reported.
+			name:                       "identity without a User is Approved even with an email claim",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "unknown-user", "email": "unknown@example.com", "email_verified": true},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("true"),
+		},
+		{
+			// A ServiceAccount whose token carries an email claim (e.g. one
+			// added by a Zitadel action) must keep its writes.
+			name:                       "ServiceAccount with an email claim is Approved",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "sa-uid", "email": "robot@acme.identity.miloapis.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			// Unchanged: emailVerified follows the email claim alone.
+			expectEmailVerified: ptr("false"),
+		},
+		{
+			// Fail closed: a state that cannot be read must never be reported
+			// as Approved.
+			name:                       "user lookup failure denies authentication",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "my-user", "email": "user@example.com"},
+			userLookupFails:            true,
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        false,
+			expectErrorSubstring:       "platform access state",
+			expectRegistrationApproval: "Rejected",
+			expectEmailVerified:        nil,
+		},
+		{
+			// Fail closed for every identity: whether it is a machine is only
+			// known once the User lookup has answered.
+			name:                       "user lookup failure denies a machine identity too",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "sa-user", "client_id": "service-account-client"},
+			userLookupFails:            true,
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        false,
+			expectErrorSubstring:       "platform access state",
+			expectRegistrationApproval: "Rejected",
+			expectEmailVerified:        nil,
+		},
+		{
+			// A human can get a token without the email scope. The User, not
+			// the missing claim, decides: a rejected human must not pass as a
+			// machine and be reported Approved.
+			name:                       "rejected human without an email claim is still Rejected",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "rejected-user", "username": "rejected@example.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Rejected",
+			// Unchanged: emailVerified follows the email claim alone.
+			expectEmailVerified: nil,
+		},
+		{
 			name:                       "machine user token active",
 			method:                     http.MethodPost,
 			token:                      validToken,
@@ -278,7 +414,24 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload)
+			users := newUserReader(t,
+				newUser("my-user", iammiloapiscomv1alpha1.PlatformAccessStateApproved),
+				newUser("verified-user", iammiloapiscomv1alpha1.PlatformAccessStateApproved),
+				newUser("unverified-user", iammiloapiscomv1alpha1.PlatformAccessStateApproved),
+				newUser("claimless-user", iammiloapiscomv1alpha1.PlatformAccessStateApproved),
+				newUser("pending-user", iammiloapiscomv1alpha1.PlatformAccessStatePending),
+				newUser("rejected-user", iammiloapiscomv1alpha1.PlatformAccessStateRejected),
+				newUser("unreconciled-user", ""),
+			)
+			var reader client.Reader = users
+			if tc.userLookupFails {
+				reader = interceptor.NewClient(users, interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return errors.New("cache unavailable")
+					},
+				})
+			}
+			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload, reader)
 			defer srv.Close()
 
 			// Build request.

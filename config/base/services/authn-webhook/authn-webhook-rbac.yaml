@@ -1,0 +1,41 @@
+# The authn-webhook caches every Milo User to report each user's platform
+# access state in TokenReview. Deployments that reach Milo through a mounted
+# kubeconfig authenticate as that identity instead, which must also be allowed
+# to get, list and watch users.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: authn-webhook
+  labels:
+    app.kubernetes.io/name: authn-webhook
+    app.kubernetes.io/part-of: auth-provider-zitadel
+    app.kubernetes.io/managed-by: kustomize
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: authn-webhook-user-reader
+  labels:
+    app.kubernetes.io/name: authn-webhook
+    app.kubernetes.io/part-of: auth-provider-zitadel
+    app.kubernetes.io/managed-by: kustomize
+rules:
+  - apiGroups: ["iam.miloapis.com"]
+    resources: ["users"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: authn-webhook-user-reader
+  labels:
+    app.kubernetes.io/name: authn-webhook
+    app.kubernetes.io/part-of: auth-provider-zitadel
+    app.kubernetes.io/managed-by: kustomize
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: authn-webhook-user-reader
+subjects:
+  - kind: ServiceAccount
+    name: authn-webhook

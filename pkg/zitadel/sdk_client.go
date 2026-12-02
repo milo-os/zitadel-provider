@@ -30,6 +30,10 @@ import (
 const (
 	localIdentityProviderID   = "zitadel-local"
 	localIdentityProviderName = "Email"
+
+	// listSessionsPageSize is the page size ListSessions requests from
+	// Zitadel. Without an explicit limit Zitadel caps the result at 100.
+	listSessionsPageSize = 100
 )
 
 type SDKConfig struct {
@@ -167,6 +171,11 @@ func (c *SDKClient) mapZitadelSession(s *sessionv2.Session) Session {
 		t := cd.AsTime()
 		lastUpdated = &t
 	}
+	var expiresAt *time.Time
+	if ed := s.GetExpirationDate(); ed != nil {
+		t := ed.AsTime()
+		expiresAt = &t
+	}
 	var metadata map[string]string
 	if md := s.GetMetadata(); len(md) > 0 {
 		metadata = make(map[string]string, len(md))
@@ -181,29 +190,39 @@ func (c *SDKClient) mapZitadelSession(s *sessionv2.Session) Session {
 		FingerprintID:   fingerprint,
 		CreatedAt:       toTime(s.GetCreationDate()),
 		LastUpdated:     lastUpdated,
+		ExpiresAt:       expiresAt,
 		UserAgent:       extractUserAgentString(zeUA),
 		Metadata:        metadata,
 		PasskeyVerified: s.GetFactors().GetWebAuthN().GetUserVerified(),
 	}
 }
 
-// ListSessions retrieves sessions for a given user using the v2 SessionService.
+// ListSessions retrieves every session for a given user using the v2
+// SessionService. It pages with an explicit limit, newest first, until
+// Zitadel returns a short page.
 func (c *SDKClient) ListSessions(ctx context.Context, userID string) ([]Session, error) {
 	klog.V(2).Infof("ListSessions: listing sessions for userID=%q", userID)
 
-	resp, err := c.sess.ListSessions(ctx, &sessionv2.ListSessionsRequest{
-		Queries: []*sessionv2.SearchQuery{
-			{Query: &sessionv2.SearchQuery_UserIdQuery{UserIdQuery: &sessionv2.UserIDQuery{Id: userID}}},
-		},
-	})
-	if err != nil {
-		klog.Errorf("ListSessions: API call failed for userID=%q: %v", userID, err)
-		return nil, err
-	}
-
-	out := make([]Session, 0, len(resp.GetSessions()))
-	for _, s := range resp.GetSessions() {
-		out = append(out, c.mapZitadelSession(s))
+	var out []Session
+	for offset := uint64(0); ; offset += listSessionsPageSize {
+		resp, err := c.sess.ListSessions(ctx, &sessionv2.ListSessionsRequest{
+			Query: &objectv2.ListQuery{Offset: offset, Limit: listSessionsPageSize},
+			Queries: []*sessionv2.SearchQuery{
+				{Query: &sessionv2.SearchQuery_UserIdQuery{UserIdQuery: &sessionv2.UserIDQuery{Id: userID}}},
+			},
+			SortingColumn: sessionv2.SessionFieldName_SESSION_FIELD_NAME_CREATION_DATE,
+		})
+		if err != nil {
+			klog.Errorf("ListSessions: API call failed for userID=%q offset=%d: %v", userID, offset, err)
+			return nil, err
+		}
+		page := resp.GetSessions()
+		for _, s := range page {
+			out = append(out, c.mapZitadelSession(s))
+		}
+		if len(page) < listSessionsPageSize {
+			break
+		}
 	}
 	klog.V(2).Infof("ListSessions: found %d session(s) for userID=%q", len(out), userID)
 	return out, nil

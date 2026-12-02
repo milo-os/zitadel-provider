@@ -50,7 +50,13 @@ func Install(s *runtime.Scheme) {
 			Version: milov1alpha1.SchemeGroupVersion.Version,
 			Kind:    "Session",
 		},
-		userScopedSelector,
+		func(label, value string) (string, string, error) {
+			// status.active=true opts into the active-only session list.
+			if label == "status.active" {
+				return label, value, nil
+			}
+			return userScopedSelector(label, value)
+		},
 	)
 
 	_ = s.AddFieldLabelConversionFunc(

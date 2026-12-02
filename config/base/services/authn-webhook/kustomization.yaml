@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
 - authn-webhook.yaml
 - authn-webhook-service.yaml
+- authn-webhook-rbac.yaml
 images:
 - name: ghcr.io/milo-os/zitadel-provider
   newTag: latest
