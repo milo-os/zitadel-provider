@@ -34,9 +34,29 @@ import (
 // If MiloSAR is nil, cross-user lookups are rejected with a clear error;
 // self-only behavior is unaffected. This lets deployments roll the binary
 // without the milo kubeconfig wired up and degrade gracefully.
+//
+// A `status.active=true` field selector limits the list to active sessions
+// (see isSessionActive). IdleWindow defaults to DefaultSessionIdleWindow and
+// Now to time.Now when unset.
 type REST struct {
-	Z       zitadel.API
-	MiloSAR utils.SubjectAccessReviewer
+	Z          zitadel.API
+	MiloSAR    utils.SubjectAccessReviewer
+	IdleWindow time.Duration
+	Now        func() time.Time
+}
+
+func (r *REST) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *REST) idleWindow() time.Duration {
+	if r.IdleWindow > 0 {
+		return r.IdleWindow
+	}
+	return DefaultSessionIdleWindow
 }
 
 var _ rest.Scoper = &REST{}
@@ -55,6 +75,10 @@ var sessionsGR = schema.GroupResource{Group: milov1alpha1.SchemeGroupVersion.Gro
 // to be visible to platform consumers (e.g. the fraud service).
 var metadataAnnotationKeys = map[string]string{
 	"maxmind/tracking-token": "iam.miloapis.com/maxmind-tracking-token",
+	// recaptcha/score is the reCAPTCHA v3 score auth-ui verified when the
+	// user signed up, as a decimal string ("0" for a missing or invalid
+	// token). The fraud service reads it as a risk signal.
+	"recaptcha/score": "iam.miloapis.com/recaptcha-score",
 }
 
 // sessionAnnotations builds the ObjectMeta.Annotations for a milo Session
@@ -93,6 +117,14 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	// status.userUID field selector targeting a different user UID, ask
 	// milo (via SAR) whether the caller can `get` that user; proceed iff
 	// allowed.
+	var activeOnly bool
+	if options != nil {
+		var err error
+		if activeOnly, err = activeOnlyRequested(options.FieldSelector); err != nil {
+			return nil, apierrors.NewBadRequest(err.Error())
+		}
+	}
+
 	uid := u.GetUID()
 	if options != nil && options.FieldSelector != nil {
 		if targetUID, err := utils.ExtractUserUIDFromFieldSelector(options.FieldSelector); err == nil && targetUID != "" && targetUID != u.GetUID() {
@@ -123,7 +155,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 			uid = targetUID
 		}
 	}
-	klog.V(2).InfoS("Listing sessions", "uid", uid)
+	klog.V(2).InfoS("Listing sessions", "uid", uid, "activeOnly", activeOnly)
 
 	zs, err := r.Z.ListSessions(ctx, uid)
 	if err != nil {
@@ -131,10 +163,14 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 		return nil, translateErr(err, "")
 	}
 
+	now := r.now()
+	if activeOnly {
+		zs = filterActiveSessions(zs, now, r.idleWindow())
+	}
+
 	out := &milov1alpha1.SessionList{
 		TypeMeta: metav1.TypeMeta{Kind: "SessionList", APIVersion: milov1alpha1.SchemeGroupVersion.String()},
 	}
-	now := time.Now()
 	for _, s := range zs {
 		out.Items = append(out.Items, milov1alpha1.Session{
 			TypeMeta: metav1.TypeMeta{Kind: "Session", APIVersion: milov1alpha1.SchemeGroupVersion.String()},
@@ -154,7 +190,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 			},
 		})
 	}
-	klog.V(3).InfoS("Listed sessions", "uid", uid, "count", len(out.Items))
+	klog.V(3).InfoS("Listed sessions", "uid", uid, "activeOnly", activeOnly, "count", len(out.Items))
 	return out, nil
 }
 
