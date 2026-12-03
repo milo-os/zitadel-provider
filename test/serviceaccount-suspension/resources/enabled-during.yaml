@@ -1,0 +1,8 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ServiceAccount
+metadata:
+  name: suspension-enabled-during
+  annotations:
+    kubernetes.io/description: "Service account for project suspension e2e testing"
+spec:
+  state: Inactive
