@@ -4,14 +4,19 @@ package keyset
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"strings"
 )
 
-// minRSAModulusBytes is 2048 bits: shorter RSA keys are not usable.
-const minRSAModulusBytes = 256
+// RSA keys are usable from 2048 to 8192 bits.
+const (
+	minRSABits = 2048
+	maxRSABits = 8192
+)
 
 var base64url = base64.RawURLEncoding.Strict()
 
@@ -39,11 +44,11 @@ type jwk struct {
 
 // UsableKeys returns the keys of a JSON Web Key Set that a token verifier can use, as a compact key set
 // in their original order, and a reason for each key it left out. A key is usable when it is an Ed25519
-// key (EdDSA), a P-256 key (ES256) or an RSA key of at least 2048 bits (RS256); its "use" is "sig" or
-// absent; its "alg", when present, names that algorithm; and it has a "kid" no other usable key has.
-// A key that carries private key material is left out, so it is never published. Each kept key is
-// published with its public members only, in their original order. An error means the document is not a
-// key set at all.
+// key (EdDSA), a P-256 key on the curve (ES256), or an RSA key of 2048 to 8192 bits whose exponent is odd,
+// at least 3 and fits in 31 bits (RS256); its "use" is "sig" or absent; its "alg", when present, names
+// that algorithm; and it has a "kid" no other usable key has. A key that carries private key material is
+// left out, so it is never published. Each kept key is published with its public members only, in their
+// original order. An error means the document is not a key set at all.
 func UsableKeys(document string) (string, []string, error) {
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
@@ -138,31 +143,39 @@ func unusable(key jwk) string {
 	if key.Kid == "" {
 		return "no kid"
 	}
-	decodedLen := func(value string) int {
-		decoded, err := base64url.DecodeString(value)
+	decoded := func(value string) []byte {
+		b, err := base64url.DecodeString(value)
 		if value == "" || err != nil || strings.ContainsAny(value, "\r\n") {
-			return -1
+			return nil
 		}
-		return len(decoded)
+		return b
 	}
 	var algorithm string
 	switch {
 	case key.Kty == "OKP" && key.Crv == "Ed25519":
-		if decodedLen(key.X) != 32 {
+		if len(decoded(key.X)) != 32 {
 			return "an Ed25519 key must be 32 bytes"
 		}
 		algorithm = "EdDSA"
 	case key.Kty == "EC" && key.Crv == "P-256":
-		if decodedLen(key.X) != 32 || decodedLen(key.Y) != 32 {
+		x, y := decoded(key.X), decoded(key.Y)
+		if len(x) != 32 || len(y) != 32 {
 			return "a P-256 key's coordinates must be 32 bytes each"
+		}
+		if _, err := ecdh.P256().NewPublicKey(append(append([]byte{4}, x...), y...)); err != nil {
+			return "a P-256 key's point is not on the curve"
 		}
 		algorithm = "ES256"
 	case key.Kty == "RSA":
-		if decodedLen(key.E) < 1 {
+		e := decoded(key.E)
+		if len(e) == 0 {
 			return "an RSA key needs an exponent"
 		}
-		if decodedLen(key.N) < minRSAModulusBytes {
-			return "an RSA key must be at least 2048 bits"
+		if exponent := new(big.Int).SetBytes(e); exponent.BitLen() > 31 || exponent.Cmp(big.NewInt(3)) < 0 || exponent.Bit(0) == 0 {
+			return "an RSA key's exponent must be odd, at least 3, and fit in 31 bits"
+		}
+		if bits := new(big.Int).SetBytes(decoded(key.N)).BitLen(); bits < minRSABits || bits > maxRSABits {
+			return fmt.Sprintf("an RSA key must have %d to %d bits", minRSABits, maxRSABits)
 		}
 		algorithm = "RS256"
 	default:
