@@ -20,6 +20,18 @@ func rsaModulus(bytesLong int) string {
 	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xc5}, bytesLong))
 }
 
+// rsaKey is an RSA key with modulus n and exponent e, both base64url.
+func rsaKey(n, e string) string {
+	return fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":%q}`, n, e)
+}
+
+// offCurve is ecY with its last bit flipped, so that (ecX, offCurve) is not a point on P-256.
+func offCurve() string {
+	y, _ := base64.RawURLEncoding.DecodeString(ecY)
+	y[len(y)-1] ^= 1
+	return base64.RawURLEncoding.EncodeToString(y)
+}
+
 func TestUsableKeys(t *testing.T) {
 	ed := func(kid, extra string) string {
 		return fmt.Sprintf(`{"kty":"OKP","crv":"Ed25519","kid":%q,"x":%q%s}`, kid, edX, extra)
@@ -34,7 +46,15 @@ func TestUsableKeys(t *testing.T) {
 		{"an Ed25519 key", ed("k1", ""), true, ""},
 		{"a P-256 key with a matching alg", fmt.Sprintf(`{"kty":"EC","crv":"P-256","kid":"k1","alg":"ES256","x":%q,"y":%q}`, ecX, ecY), true, ""},
 		{"a 2048-bit RSA key", fmt.Sprintf(`{"kty":"RSA","kid":"k1","use":"sig","n":%q,"e":"AQAB"}`, rsaModulus(256)), true, ""},
-		{"a 1024-bit RSA key", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB"}`, rsaModulus(128)), false, "at least 2048 bits"},
+		{"a 1024-bit RSA key", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB"}`, rsaModulus(128)), false, "2048 to 8192 bits"},
+		{"an 8192-bit RSA key", rsaKey(rsaModulus(1024), "AQAB"), true, ""},
+		{"an 8200-bit RSA key", rsaKey(rsaModulus(1025), "AQAB"), false, "2048 to 8192 bits"},
+		{"a 2040-bit modulus padded to 256 bytes", rsaKey(base64.RawURLEncoding.EncodeToString(append([]byte{0}, bytes.Repeat([]byte{0xc5}, 255)...)), "AQAB"), false, "2048 to 8192 bits"},
+		{"an even RSA exponent", rsaKey(rsaModulus(256), "Ag"), false, "exponent must be odd"},
+		{"an RSA exponent of 1", rsaKey(rsaModulus(256), "AQ"), false, "exponent must be odd"},
+		{"an RSA exponent over 31 bits", rsaKey(rsaModulus(256), "gAAAAQ"), false, "exponent must be odd"},
+		{"the largest 31-bit RSA exponent", rsaKey(rsaModulus(256), "f____w"), true, ""},
+		{"a P-256 point off the curve", fmt.Sprintf(`{"kty":"EC","crv":"P-256","kid":"k1","x":%q,"y":%q}`, ecX, offCurve()), false, "not on the curve"},
 		{"an RSA key with no exponent", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q}`, rsaModulus(256)), false, "exponent"},
 		{"an encryption key", ed("k1", `,"use":"enc"`), false, `"use" is not "sig"`},
 		{"an alg that does not match the key", ed("k1", `,"alg":"RS256"`), false, "does not match"},
