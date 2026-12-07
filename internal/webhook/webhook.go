@@ -64,8 +64,9 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.R
 			// generated email, so a machine is an email-less token, or one with
 			// no Milo User whose email is a ServiceAccount address. Requiring
 			// both for the latter keeps a human from posing as a machine.
+			isMachine := claims.Email == "" || (user == nil && isServiceAccountEmail(claims.Email, serviceAccountEmailSuffix))
 			var emailVerified *bool
-			if claims.Email != "" && !(user == nil && isServiceAccountEmail(claims.Email, serviceAccountEmailSuffix)) {
+			if !isMachine {
 				verified := claims.EmailVerified
 				emailVerified = &verified
 			}
