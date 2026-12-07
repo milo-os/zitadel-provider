@@ -100,7 +100,7 @@ func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]
 		t.Fatalf("create introspector: %v", err)
 	}
 
-	handler := NewAuthenticationWebhookV1(introspector, users)
+	handler := NewAuthenticationWebhookV1(introspector, users, "identity.miloapis.com")
 	return handler, introspectionSrv
 }
 
@@ -298,9 +298,11 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			expectEmailVerified:        ptr("true"),
 		},
 		{
-			// A ServiceAccount whose token carries an email claim (e.g. one
-			// added by a Zitadel action) must keep its writes.
-			name:                       "ServiceAccount with an email claim is Approved",
+			// ServiceAccounts are Zitadel machine users with a generated
+			// {name}@{project}.identity.miloapis.com address, so their tokens
+			// carry an email claim. With no Milo User they are machines: the
+			// key stays off and their writes are admitted downstream.
+			name:                       "ServiceAccount with an email claim is a machine",
 			method:                     http.MethodPost,
 			token:                      validToken,
 			introspectionStatus:        http.StatusOK,
@@ -308,8 +310,45 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			expectHTTPCode:             http.StatusOK,
 			expectAuthenticated:        true,
 			expectRegistrationApproval: "Approved",
-			// Unchanged: emailVerified follows the email claim alone.
-			expectEmailVerified: ptr("false"),
+			expectEmailVerified:        nil,
+		},
+		{
+			// The suffix is matched case-insensitively on the domain.
+			name:                       "ServiceAccount email in upper case is a machine",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "sa-uid", "email": "Robot@ACME.Identity.MiloAPIs.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        nil,
+		},
+		{
+			// A human with a Milo User is never a machine, whatever address
+			// they signed up with.
+			name:                       "human with a ServiceAccount-shaped email keeps the verdict",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "unverified-user", "email": "me@acme.identity.miloapis.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
+		},
+		{
+			// Only the suffix as a whole domain label counts: a look-alike
+			// domain is still a human address.
+			name:                       "look-alike domain without a Milo User is still human",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "unknown-user", "email": "me@evilidentity.miloapis.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
 		},
 		{
 			// Fail closed: a state that cannot be read must never be reported

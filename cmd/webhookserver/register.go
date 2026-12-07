@@ -57,11 +57,13 @@ type passkeyCodeMinter interface {
 
 // webhookDeps are the collaborators the endpoints are built from.
 type webhookDeps struct {
-	introspector   *token.Introspector
-	users          client.Reader
-	directClient   client.Client
-	allowedClients []string
-	newMinter      func(context.Context, *config.WebhookServerConfig) (passkeyCodeMinter, error)
+	introspector *token.Introspector
+	users        client.Reader
+
+	serviceAccountEmailSuffix string
+	directClient              client.Client
+	allowedClients            []string
+	newMinter                 func(context.Context, *config.WebhookServerConfig) (passkeyCodeMinter, error)
 }
 
 // newRecoveryMinter builds the recovery endpoint's Zitadel client from the service
@@ -96,7 +98,7 @@ func registerEndpoints(
 ) {
 	reg = shutdownSafeRegistrar{reg}
 
-	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users)
+	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users, deps.serviceAccountEmailSuffix)
 	reg.Register(webhookv1.Endpoint, webhookv1)
 
 	if cfg.EmailVerificationTemplate != "" {

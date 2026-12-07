@@ -225,7 +225,7 @@ func TestRegisterEndpoints_ServiceAccountKeyIrrelevantWithoutRecovery(t *testing
 
 // tokenReviewEndpoint duplicates the handler's value; keep the two from drifting.
 func TestTokenReviewEndpointMatchesTheHandler(t *testing.T) {
-	if got := webhook.NewAuthenticationWebhookV1(nil, nil).Endpoint; got != tokenReviewEndpoint {
+	if got := webhook.NewAuthenticationWebhookV1(nil, nil, "").Endpoint; got != tokenReviewEndpoint {
 		t.Fatalf("tokenReviewEndpoint is %q but the handler registers %q", tokenReviewEndpoint, got)
 	}
 }
