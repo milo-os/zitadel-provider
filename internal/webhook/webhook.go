@@ -19,7 +19,8 @@ type Webhook struct {
 // NewAuthenticationWebhookV1 returns the TokenReview webhook.
 // serviceAccountEmailSuffix is the domain suffix the ServiceAccount controller
 // gives machine users' email addresses (--email-address-suffix there).
-func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader, serviceAccountEmailSuffix string) *Webhook {
+// machines confirms such a subject with Zitadel; nil confirms none.
+func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader, serviceAccountEmailSuffix string, machines *MachineConfirmer) *Webhook {
 	return &Webhook{
 		Handler: HandlerFunc(func(ctx context.Context, request Request) Response {
 			log := logf.Log.WithName("authentication-webhook").WithValues()
@@ -61,10 +62,11 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.R
 
 			// nil leaves the key off for machine identities; see Allowed for why
 			// absence and false are not interchangeable. ServiceAccounts carry a
-			// generated email, so a machine is an email-less token, or one with
-			// no Milo User whose email is a ServiceAccount address. Requiring
-			// both for the latter keeps a human from posing as a machine.
-			isMachine := claims.Email == "" || (user == nil && isServiceAccountEmail(claims.Email, serviceAccountEmailSuffix))
+			// generated email, so an email alone does not make a human. A token
+			// with one is a machine only when Zitadel confirms the account type;
+			// the address and the missing Milo User just decide whether to ask.
+			isMachine := claims.Email == "" ||
+				(user == nil && isServiceAccountEmail(claims.Email, serviceAccountEmailSuffix) && machines.IsMachine(ctx, sub))
 			var emailVerified *bool
 			if !isMachine {
 				verified := claims.EmailVerified

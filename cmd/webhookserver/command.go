@@ -231,6 +231,7 @@ func runWebhookServer(cfg *config.WebhookServerConfig) error {
 		newMinter:      newRecoveryMinter,
 
 		serviceAccountEmailSuffix: cfg.ServiceAccountEmailSuffix,
+		machines:                  newMachineConfirmer(ctx, log, cfg),
 	})
 
 	log.Info("Starting manager")

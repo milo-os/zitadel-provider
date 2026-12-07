@@ -91,6 +91,9 @@ type User struct {
 	// It is the authoritative source for milo's User.status.emailVerified and
 	// the signal abandoned-account GC selects on.
 	IsEmailVerified bool
+	// IsMachine reports whether Zitadel holds this account as a machine user.
+	// Set by GetUserByID.
+	IsMachine bool
 	// CreatedAt is when the Zitadel account was created. GC compares it against
 	// the retention window; the zero value means the API did not report one, and
 	// callers must treat that as "unknown age" rather than "ancient".

@@ -79,7 +79,7 @@ func generateCredentialsFile(t *testing.T) string {
 // buildTestHandler returns the HTTP handler under test along with the
 // underlying introspection test server so that the caller can control the
 // server's behaviour.
-func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]any, users client.Reader) (http.Handler, *httptest.Server) {
+func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]any, users client.Reader, machines *MachineConfirmer) (http.Handler, *httptest.Server) {
 	t.Helper()
 
 	// Create a fake Zitadel introspection endpoint.
@@ -100,7 +100,7 @@ func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]
 		t.Fatalf("create introspector: %v", err)
 	}
 
-	handler := NewAuthenticationWebhookV1(introspector, users, "identity.miloapis.com")
+	handler := NewAuthenticationWebhookV1(introspector, users, "identity.miloapis.com", machines)
 	return handler, introspectionSrv
 }
 
@@ -153,6 +153,8 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 		expectEmailVerified *string
 		// userLookupFails makes every User read fail with a server error.
 		userLookupFails bool
+		// noMachineConfirmer runs the webhook without a Zitadel client.
+		noMachineConfirmer bool
 	}{
 		{
 			name:           "method not allowed",
@@ -300,8 +302,8 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 		{
 			// ServiceAccounts are Zitadel machine users with a generated
 			// {name}@{project}.identity.miloapis.com address, so their tokens
-			// carry an email claim. With no Milo User they are machines: the
-			// key stays off and their writes are admitted downstream.
+			// carry an email claim. Zitadel confirms the account is a machine:
+			// the key stays off and their writes are admitted downstream.
 			name:                       "ServiceAccount with an email claim is a machine",
 			method:                     http.MethodPost,
 			token:                      validToken,
@@ -323,6 +325,54 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			expectAuthenticated:        true,
 			expectRegistrationApproval: "Approved",
 			expectEmailVerified:        nil,
+		},
+		{
+			// The provisioning gap: a human with no Milo User yet whose address
+			// looks like a ServiceAccount's. Zitadel says human, so the verdict
+			// stays.
+			name:                       "unprovisioned human with a ServiceAccount-shaped email keeps the verdict",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "unprovisioned-human", "email": "me@acme.identity.miloapis.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
+		},
+		{
+			name:                       "ServiceAccount-shaped email unknown to Zitadel keeps the verdict",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "not-in-zitadel", "email": "robot@acme.identity.miloapis.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
+		},
+		{
+			name:                       "ServiceAccount-shaped email keeps the verdict when Zitadel cannot answer",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "zitadel-unavailable", "email": "robot@acme.identity.miloapis.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
+		},
+		{
+			name:                       "ServiceAccount keeps the verdict without a Zitadel client",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "sa-uid", "email": "robot@acme.identity.miloapis.com"},
+			noMachineConfirmer:         true,
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
 		},
 		{
 			// A human with a Milo User is never a machine, whatever address
@@ -470,7 +520,14 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 					},
 				})
 			}
-			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload, reader)
+			machines := NewMachineConfirmer(&fakeZitadelUsers{
+				machines: map[string]bool{"sa-uid": true, "unprovisioned-human": false, "unverified-user": false, "unknown-user": false},
+				fail:     map[string]bool{"zitadel-unavailable": true},
+			})
+			if tc.noMachineConfirmer {
+				machines = nil
+			}
+			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload, reader, machines)
 			defer srv.Close()
 
 			// Build request.
