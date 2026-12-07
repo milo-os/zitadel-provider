@@ -35,8 +35,10 @@ func TestMachineConfirmer(t *testing.T) {
 	t.Run("confirms a machine and remembers it", func(t *testing.T) {
 		users := &fakeZitadelUsers{machines: map[string]bool{"sa": true}}
 		m := NewMachineConfirmer(users)
-		if !m.IsMachine(ctx, "sa") || !m.IsMachine(ctx, "sa") {
-			t.Fatal("expected sa to be confirmed as a machine")
+		for range 2 {
+			if !m.IsMachine(ctx, "sa") {
+				t.Fatal("expected sa to be confirmed as a machine")
+			}
 		}
 		if got := users.calls.Load(); got != 1 {
 			t.Fatalf("expected one Zitadel read, got %d", got)
@@ -50,8 +52,10 @@ func TestMachineConfirmer(t *testing.T) {
 		}
 		m := NewMachineConfirmer(users)
 		for _, id := range []string{"human", "down", "missing", ""} {
-			if m.IsMachine(ctx, id) || m.IsMachine(ctx, id) {
-				t.Fatalf("expected %q not to be confirmed", id)
+			for range 2 {
+				if m.IsMachine(ctx, id) {
+					t.Fatalf("expected %q not to be confirmed", id)
+				}
 			}
 		}
 		if got := users.calls.Load(); got != 6 {
