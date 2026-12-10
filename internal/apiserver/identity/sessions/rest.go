@@ -259,9 +259,15 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 		klog.ErrorS(err, "Failed to get session before delete", "name", name)
 		return nil, false, translateErr(err, name)
 	}
+	if s.UserID == "" {
+		klog.V(1).InfoS("Forbidden: session has no owner", "name", name, "requestor", u.GetUID())
+		return nil, false, apierrors.NewForbidden(sessionsGR, name, errors.New("session has no owner"))
+	}
 	if s.UserID != u.GetUID() {
-		if err := r.authorizeCrossUser(ctx, u, s.UserID); err != nil {
-			klog.V(1).InfoS("Forbidden: session not owned by user", "name", name, "owner", s.UserID, "requestor", u.GetUID())
+		if err := r.authorizeCrossUser(ctx, u, name, s.UserID); err != nil {
+			if apierrors.IsForbidden(err) {
+				klog.V(1).InfoS("Forbidden: session not owned by user", "name", name, "owner", s.UserID, "requestor", u.GetUID())
+			}
 			return nil, false, err
 		}
 	}
@@ -275,9 +281,9 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 
 // authorizeCrossUser applies the rule List uses for another user's sessions:
 // the caller must be allowed to `get iam.miloapis.com/users/<targetUID>`.
-func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, targetUID string) error {
+func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, name, targetUID string) error {
 	if r.MiloSAR == nil {
-		return apierrors.NewForbidden(sessionsGR, "", errors.New("not owner"))
+		return apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
 	}
 	allowed, err := utils.CanGetUser(ctx, r.MiloSAR, caller, targetUID)
 	if err != nil {
@@ -285,7 +291,7 @@ func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, targetU
 		return apierrors.NewInternalError(err)
 	}
 	if !allowed {
-		return apierrors.NewForbidden(sessionsGR, "", errors.New("not owner"))
+		return apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
 	}
 	return nil
 }

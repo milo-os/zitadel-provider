@@ -2,12 +2,11 @@ package sessions
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
-
-	"errors"
-	"net/http"
 
 	authzv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -204,6 +203,7 @@ func TestDelete(t *testing.T) {
 		sar        *decisionSAR // nil leaves REST.MiloSAR unset
 		wantErr    func(error) bool
 		wantDelete bool
+		wantName   string // expected name on a Forbidden error
 	}{
 		{name: "own session", fake: &deleteFake{session: own}, wantDelete: true},
 		{
@@ -216,8 +216,9 @@ func TestDelete(t *testing.T) {
 			fake:    &deleteFake{getErr: status.Error(codes.Unavailable, "down")},
 			wantErr: apierrors.IsServiceUnavailable,
 		},
-		{name: "other user, no SAR client", fake: &deleteFake{session: other}, wantErr: apierrors.IsForbidden},
-		{name: "other user, SAR denies", fake: &deleteFake{session: other}, sar: &decisionSAR{}, wantErr: apierrors.IsForbidden},
+		{name: "other user, no SAR client", fake: &deleteFake{session: other}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
+		{name: "SAR is not asked about an empty owner", fake: &deleteFake{session: &zitadel.Session{ID: "s-1"}}, sar: &decisionSAR{allowed: true}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
+		{name: "other user, SAR denies", fake: &deleteFake{session: other}, sar: &decisionSAR{}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
 		{name: "other user, SAR allows", fake: &deleteFake{session: other}, sar: &decisionSAR{allowed: true}, wantDelete: true},
 		{
 			name:    "other user, SAR errors",
@@ -239,6 +240,12 @@ func TestDelete(t *testing.T) {
 				if err == nil || !tt.wantErr(err) {
 					t.Fatalf("err = %v, wrong error kind", err)
 				}
+				if tt.wantName != "" {
+					var se *apierrors.StatusError
+					if !errors.As(err, &se) || se.ErrStatus.Details == nil || se.ErrStatus.Details.Name != tt.wantName {
+						t.Errorf("err = %v, want details name %q", err, tt.wantName)
+					}
+				}
 			case err != nil:
 				t.Fatalf("Delete() error: %v", err)
 			default:
@@ -248,6 +255,12 @@ func TestDelete(t *testing.T) {
 			}
 			if got := len(tt.fake.deleted) == 1; got != tt.wantDelete {
 				t.Errorf("DeleteSession called = %v (%v), want %v", got, tt.fake.deleted, tt.wantDelete)
+			}
+			if tt.wantDelete && tt.fake.deleted[0] != "s-1" {
+				t.Errorf("deleted %q, want s-1", tt.fake.deleted[0])
+			}
+			if tt.name == "SAR is not asked about an empty owner" && tt.sar.got != nil {
+				t.Errorf("SAR was asked about %#v for a session with no owner", tt.sar.got.Spec.ResourceAttributes)
 			}
 		})
 	}
