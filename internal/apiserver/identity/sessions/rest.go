@@ -36,13 +36,16 @@ import (
 // without the milo kubeconfig wired up and degrade gracefully.
 //
 // A `status.active=true` field selector limits the list to active sessions
-// (see isSessionActive). IdleWindow defaults to DefaultSessionIdleWindow and
-// Now to time.Now when unset.
+// (see isSessionActive). A `status.recent=true` field selector limits it to
+// sessions created within RecentWindow (see isSessionRecent). Both selectors
+// together apply both rules. IdleWindow defaults to DefaultSessionIdleWindow,
+// RecentWindow to DefaultSessionRecentWindow and Now to time.Now when unset.
 type REST struct {
-	Z          zitadel.API
-	MiloSAR    utils.SubjectAccessReviewer
-	IdleWindow time.Duration
-	Now        func() time.Time
+	Z            zitadel.API
+	MiloSAR      utils.SubjectAccessReviewer
+	IdleWindow   time.Duration
+	RecentWindow time.Duration
+	Now          func() time.Time
 }
 
 func (r *REST) now() time.Time {
@@ -57,6 +60,13 @@ func (r *REST) idleWindow() time.Duration {
 		return r.IdleWindow
 	}
 	return DefaultSessionIdleWindow
+}
+
+func (r *REST) recentWindow() time.Duration {
+	if r.RecentWindow > 0 {
+		return r.RecentWindow
+	}
+	return DefaultSessionRecentWindow
 }
 
 var _ rest.Scoper = &REST{}
@@ -117,10 +127,13 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	// status.userUID field selector targeting a different user UID, ask
 	// milo (via SAR) whether the caller can `get` that user; proceed iff
 	// allowed.
-	var activeOnly bool
+	var activeOnly, recentOnly bool
 	if options != nil {
 		var err error
 		if activeOnly, err = activeOnlyRequested(options.FieldSelector); err != nil {
+			return nil, apierrors.NewBadRequest(err.Error())
+		}
+		if recentOnly, err = recentOnlyRequested(options.FieldSelector); err != nil {
 			return nil, apierrors.NewBadRequest(err.Error())
 		}
 	}
@@ -155,7 +168,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 			uid = targetUID
 		}
 	}
-	klog.V(2).InfoS("Listing sessions", "uid", uid, "activeOnly", activeOnly)
+	klog.V(2).InfoS("Listing sessions", "uid", uid, "activeOnly", activeOnly, "recentOnly", recentOnly)
 
 	zs, err := r.Z.ListSessions(ctx, uid)
 	if err != nil {
@@ -166,6 +179,9 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	now := r.now()
 	if activeOnly {
 		zs = filterActiveSessions(zs, now, r.idleWindow())
+	}
+	if recentOnly {
+		zs = filterRecentSessions(zs, now, r.recentWindow())
 	}
 
 	out := &milov1alpha1.SessionList{
@@ -190,7 +206,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 			},
 		})
 	}
-	klog.V(3).InfoS("Listed sessions", "uid", uid, "activeOnly", activeOnly, "count", len(out.Items))
+	klog.V(3).InfoS("Listed sessions", "uid", uid, "activeOnly", activeOnly, "recentOnly", recentOnly, "count", len(out.Items))
 	return out, nil
 }
 

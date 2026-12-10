@@ -51,8 +51,9 @@ func Install(s *runtime.Scheme) {
 			Kind:    "Session",
 		},
 		func(label, value string) (string, string, error) {
-			// status.active=true opts into the active-only session list.
-			if label == "status.active" {
+			// status.active=true and status.recent=true opt into the
+			// active-only and recent-only session lists.
+			if label == "status.active" || label == "status.recent" {
 				return label, value, nil
 			}
 			return userScopedSelector(label, value)
