@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/klog/v2"
@@ -253,12 +254,40 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 		return nil, false, apierrors.NewUnauthorized("no user in context")
 	}
 	klog.V(2).InfoS("Deleting session", "name", name, "requestor", u.GetUID())
-	if err := r.Z.DeleteSession(ctx, u.GetUID(), name); err != nil {
+	s, err := r.Z.GetSession(ctx, name)
+	if err != nil {
+		klog.ErrorS(err, "Failed to get session before delete", "name", name)
+		return nil, false, translateErr(err, name)
+	}
+	if s.UserID != u.GetUID() {
+		if err := r.authorizeCrossUser(ctx, u, s.UserID); err != nil {
+			klog.V(1).InfoS("Forbidden: session not owned by user", "name", name, "owner", s.UserID, "requestor", u.GetUID())
+			return nil, false, err
+		}
+	}
+	if err := r.Z.DeleteSession(ctx, s.UserID, name); err != nil {
 		klog.ErrorS(err, "Failed to delete session", "name", name)
 		return nil, false, translateErr(err, name)
 	}
 	klog.V(1).InfoS("Deleted session", "name", name)
 	return &metav1.Status{Status: metav1.StatusSuccess, Code: http.StatusOK}, true, nil
+}
+
+// authorizeCrossUser applies the rule List uses for another user's sessions:
+// the caller must be allowed to `get iam.miloapis.com/users/<targetUID>`.
+func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, targetUID string) error {
+	if r.MiloSAR == nil {
+		return apierrors.NewForbidden(sessionsGR, "", errors.New("not owner"))
+	}
+	allowed, err := utils.CanGetUser(ctx, r.MiloSAR, caller, targetUID)
+	if err != nil {
+		klog.ErrorS(err, "SubjectAccessReview against milo failed", "requestor", caller.GetUID(), "targetUID", targetUID)
+		return apierrors.NewInternalError(err)
+	}
+	if !allowed {
+		return apierrors.NewForbidden(sessionsGR, "", errors.New("not owner"))
+	}
+	return nil
 }
 
 func translateErr(err error, name string) error {

@@ -6,11 +6,19 @@ import (
 	"testing"
 	"time"
 
+	"errors"
+	"net/http"
+
+	authzv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metainternal "k8s.io/apimachinery/pkg/apis/meta/internalversion"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 )
@@ -145,5 +153,115 @@ func TestListRejectsUnsupportedRecentSelector(t *testing.T) {
 				t.Errorf("Zitadel was queried for %q; a rejected selector must not reach it", z.listedUser)
 			}
 		})
+	}
+}
+
+// deleteFake serves GetSession and records DeleteSession calls. Any other
+// method panics via the embedded nil interface.
+type deleteFake struct {
+	zitadel.API
+	session    *zitadel.Session
+	getErr     error
+	deleted    []string
+	deletedFor string
+}
+
+func (f *deleteFake) GetSession(_ context.Context, _ string) (*zitadel.Session, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	return f.session, nil
+}
+
+func (f *deleteFake) DeleteSession(_ context.Context, userID, sessionID string) error {
+	f.deleted = append(f.deleted, sessionID)
+	f.deletedFor = userID
+	return nil
+}
+
+type decisionSAR struct {
+	allowed bool
+	err     error
+	got     *authzv1.SubjectAccessReview
+}
+
+func (d *decisionSAR) Create(_ context.Context, sar *authzv1.SubjectAccessReview, _ metav1.CreateOptions) (*authzv1.SubjectAccessReview, error) {
+	d.got = sar
+	if d.err != nil {
+		return nil, d.err
+	}
+	out := sar.DeepCopy()
+	out.Status.Allowed = d.allowed
+	return out, nil
+}
+
+func TestDelete(t *testing.T) {
+	own := &zitadel.Session{ID: "s-1", UserID: "u-1"}
+	other := &zitadel.Session{ID: "s-1", UserID: "u-2"}
+	tests := []struct {
+		name       string
+		fake       *deleteFake
+		sar        *decisionSAR // nil leaves REST.MiloSAR unset
+		wantErr    func(error) bool
+		wantDelete bool
+	}{
+		{name: "own session", fake: &deleteFake{session: own}, wantDelete: true},
+		{
+			name:    "missing session",
+			fake:    &deleteFake{getErr: status.Error(codes.NotFound, "no session")},
+			wantErr: apierrors.IsNotFound,
+		},
+		{
+			name:    "lookup failure",
+			fake:    &deleteFake{getErr: status.Error(codes.Unavailable, "down")},
+			wantErr: apierrors.IsServiceUnavailable,
+		},
+		{name: "other user, no SAR client", fake: &deleteFake{session: other}, wantErr: apierrors.IsForbidden},
+		{name: "other user, SAR denies", fake: &deleteFake{session: other}, sar: &decisionSAR{}, wantErr: apierrors.IsForbidden},
+		{name: "other user, SAR allows", fake: &deleteFake{session: other}, sar: &decisionSAR{allowed: true}, wantDelete: true},
+		{
+			name:    "other user, SAR errors",
+			fake:    &deleteFake{session: other},
+			sar:     &decisionSAR{err: errors.New("milo down")},
+			wantErr: apierrors.IsInternalError,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &REST{Z: tt.fake}
+			if tt.sar != nil {
+				r.MiloSAR = tt.sar
+			}
+			ctx := request.WithUser(context.Background(), &user.DefaultInfo{Name: "caller", UID: "u-1"})
+			obj, _, err := r.Delete(ctx, "s-1", nil, nil)
+			switch {
+			case tt.wantErr != nil:
+				if err == nil || !tt.wantErr(err) {
+					t.Fatalf("err = %v, wrong error kind", err)
+				}
+			case err != nil:
+				t.Fatalf("Delete() error: %v", err)
+			default:
+				if st, ok := obj.(*metav1.Status); !ok || st.Status != metav1.StatusSuccess || st.Code != http.StatusOK {
+					t.Errorf("result = %#v, want Success status", obj)
+				}
+			}
+			if got := len(tt.fake.deleted) == 1; got != tt.wantDelete {
+				t.Errorf("DeleteSession called = %v (%v), want %v", got, tt.fake.deleted, tt.wantDelete)
+			}
+		})
+	}
+}
+
+func TestDeleteAsksMiloAboutTheOwner(t *testing.T) {
+	f := &deleteFake{session: &zitadel.Session{ID: "s-1", UserID: "u-2"}}
+	sar := &decisionSAR{allowed: true}
+	r := &REST{Z: f, MiloSAR: sar}
+	ctx := request.WithUser(context.Background(), &user.DefaultInfo{Name: "staff", UID: "u-1"})
+	if _, _, err := r.Delete(ctx, "s-1", nil, nil); err != nil {
+		t.Fatalf("Delete() error: %v", err)
+	}
+	if sar.got == nil || sar.got.Spec.ResourceAttributes.Name != "u-2" {
+		t.Fatalf("SAR = %#v, want a review of get users/u-2", sar.got)
 	}
 }
