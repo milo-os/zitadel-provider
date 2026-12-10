@@ -16,7 +16,7 @@ func TestSessionFieldLabels(t *testing.T) {
 	Install(s)
 	gvk := func(kind string) schema.GroupVersionKind { return milov1alpha1.SchemeGroupVersion.WithKind(kind) }
 
-	for _, label := range []string{"status.userUID", "status.active", "metadata.name"} {
+	for _, label := range []string{"status.userUID", "status.active", "status.recent", "metadata.name"} {
 		got, _, err := s.ConvertFieldLabel(gvk("Session"), label, "v")
 		if err != nil || got != label {
 			t.Errorf("Session %s: got (%q, %v), want passthrough", label, got, err)

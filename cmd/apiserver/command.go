@@ -74,7 +74,8 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 		accountRecoveryMaxPerHour      int
 		notificationNamespace          string
 		// Sessions
-		sessionIdleWindow time.Duration
+		sessionIdleWindow   time.Duration
+		sessionRecentWindow time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -222,7 +223,7 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 			}
 
 			storage := map[string]rest.Storage{
-				"sessions":       &registrysessions.REST{Z: zc, MiloSAR: miloSAR, IdleWindow: sessionIdleWindow},
+				"sessions":       &registrysessions.REST{Z: zc, MiloSAR: miloSAR, IdleWindow: sessionIdleWindow, RecentWindow: sessionRecentWindow},
 				"useridentities": &registryuseridentities.REST{Z: zc, MiloSAR: miloSAR},
 				"passkeys":       &registrypasskeys.REST{Z: zc, MiloSAR: miloSAR},
 				"serviceaccountkeys": &registryserviceaccountkeys.REST{
@@ -258,6 +259,8 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 	cmd.Flags().StringSliceVar(&requestHeaderExtraHeadersPref, "requestheader-extra-headers-prefix", nil, "Header name prefixes to determine user extra info")
 	cmd.Flags().DurationVar(&sessionIdleWindow, "session-idle-window", registrysessions.DefaultSessionIdleWindow,
 		"How long a session without an expiration date counts as active after its last change. Applies to session lists filtered with status.active=true.")
+	cmd.Flags().DurationVar(&sessionRecentWindow, "session-recent-window", registrysessions.DefaultSessionRecentWindow,
+		"How far back a session's creation date may lie to be returned by lists filtered with status.recent=true.")
 	cmd.Flags().StringVar(&zitadelIssuer, "zitadel-issuer", "", "Zitadel issuer URL")
 	cmd.Flags().StringVar(&zitadelAPI, "zitadel-api", "", "Zitadel API base URL")
 	cmd.Flags().StringVar(&zitadelKeyPath, "zitadel-key", "", "Path to Zitadel machine account key")
