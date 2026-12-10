@@ -57,6 +57,11 @@ func NewAuthenticationWebhookServerCommand(globalConfig *config.GlobalConfig) *c
 			"(carries userId; required by --account-recovery-template, which mints a passkey "+
 			"registration code). This is NOT --zitadel-private-key: an application key cannot mint "+
 			"a service-user JWT. Empty disables account recovery rather than failing startup")
+	cmd.Flags().StringVar(&cfg.BrokerIssuer, "broker-issuer", "",
+		"the workload token broker's issuer: tokens with this exact iss are verified locally, never introspected (empty: off)")
+	cmd.Flags().StringVar(&cfg.BrokerAudience, "broker-audience", "", "the API's audience in the broker's tokens")
+	cmd.Flags().StringVar(&cfg.BrokerKeysFile, "broker-keys-file", "", "the broker's public key set (a JSON Web Key Set file, read when it changes)")
+	cmd.Flags().DurationVar(&cfg.BrokerMaxLifetime, "broker-max-lifetime", 10*time.Minute, "the longest lifetime a broker token may have")
 	cmd.Flags().StringVar(&cfg.ZitadelDomain, "zitadel-domain", "https://your_domain", "base URL of the Auth Provider instance (e.g., https://auth.example.com)")
 	cmd.Flags().DurationVar(&cfg.JwtExpiration, "jwt-expiration", time.Hour, "JWT token expiration duration (e.g., 1h, 30m, 2h30m)")
 	cmd.Flags().DurationVar(&cfg.JwtRefreshBefore, "jwt-refresh-before", 5*time.Minute, "Leeway before JWT expiry to consider cache invalid and force refresh (e.g., 5m)")

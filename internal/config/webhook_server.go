@@ -22,6 +22,17 @@ type WebhookServerConfig struct {
 	// /healthz, which answers while the process serves HTTP.
 	HealthProbeBindAddress string
 
+	// BrokerIssuer, when set, sends tokens with this exact "iss" to the workload
+	// token broker's verifier instead of introspection. Empty leaves the
+	// webhook as it was.
+	BrokerIssuer string
+	// BrokerAudience is the API's audience in the broker's tokens.
+	BrokerAudience string
+	// BrokerKeysFile is the broker's public key set, delivered out of band.
+	BrokerKeysFile string
+	// BrokerMaxLifetime caps a broker token's lifetime.
+	BrokerMaxLifetime time.Duration
+
 	// EmailVerificationTemplate is the EmailTemplate resource used for signup
 	// verification mail. Empty disables the endpoint entirely — the route is not
 	// registered, so an unconfigured deployment cannot send.

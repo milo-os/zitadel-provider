@@ -11,6 +11,7 @@ import (
 
 	"go.miloapis.com/auth-provider-zitadel/internal/config"
 	webhook "go.miloapis.com/auth-provider-zitadel/internal/webhook"
+	"go.miloapis.com/auth-provider-zitadel/internal/webhook/brokertoken"
 	token "go.miloapis.com/auth-provider-zitadel/pkg/token"
 	"go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 )
@@ -96,7 +97,19 @@ func registerEndpoints(
 ) {
 	reg = shutdownSafeRegistrar{reg}
 
-	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users)
+	var broker webhook.BrokerVerifier
+	if cfg.BrokerIssuer != "" {
+		v, err := brokertoken.New(brokertoken.Config{Issuer: cfg.BrokerIssuer, Audience: cfg.BrokerAudience,
+			KeysFile: cfg.BrokerKeysFile, MaxLifetime: cfg.BrokerMaxLifetime})
+		if err != nil {
+			// Fail closed: tokens with the broker's issuer are refused, never introspected.
+			log.Error(err, "the broker token verifier is misconfigured; refusing every broker token")
+			broker = webhook.RefuseBrokerTokens(cfg.BrokerIssuer)
+		} else {
+			broker = v
+		}
+	}
+	webhookv1 := webhook.NewAuthenticationWebhookV1WithBroker(deps.introspector, deps.users, broker)
 	reg.Register(webhookv1.Endpoint, webhookv1)
 
 	if cfg.EmailVerificationTemplate != "" {

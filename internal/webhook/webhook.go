@@ -7,6 +7,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"go.miloapis.com/auth-provider-zitadel/internal/webhook/brokertoken"
 	"go.miloapis.com/auth-provider-zitadel/pkg/token"
 )
 
@@ -17,6 +18,14 @@ type Webhook struct {
 
 // NewAuthenticationWebhookV1 returns the TokenReview webhook.
 func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader) *Webhook {
+	return NewAuthenticationWebhookV1WithBroker(introspector, users, nil)
+}
+
+// NewAuthenticationWebhookV1WithBroker returns the TokenReview webhook, which
+// also verifies a workload token broker's tokens locally when broker is set.
+// A token whose unverified "iss" is the broker's takes that path alone: if it
+// fails any check it is refused, and never introspected.
+func NewAuthenticationWebhookV1WithBroker(introspector *token.Introspector, users client.Reader, broker BrokerVerifier) *Webhook {
 	return &Webhook{
 		Handler: HandlerFunc(func(ctx context.Context, request Request) Response {
 			log := logf.Log.WithName("authentication-webhook").WithValues()
@@ -26,6 +35,12 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.R
 				// If the token is empty we cannot authenticate the request.
 				log.Info("Authentication failed: empty token provided")
 				return Denied("empty token provided")
+			}
+
+			if broker != nil {
+				if iss, ok := brokertoken.UnverifiedIssuer(token); ok && iss == broker.Issuer() {
+					return authenticateBrokerToken(ctx, broker, users, token)
+				}
 			}
 
 			claims, err := introspector.Introspect(ctx, token)
