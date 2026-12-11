@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,10 +179,13 @@ func (f *deleteFake) DeleteSession(_ context.Context, userID, sessionID string) 
 	return nil
 }
 
+// decisionSAR answers every review with allowed, unless onlyVerbs is set: then
+// a review is allowed only for those verbs.
 type decisionSAR struct {
-	allowed bool
-	err     error
-	got     *authzv1.SubjectAccessReview
+	allowed   bool
+	onlyVerbs []string
+	err       error
+	got       *authzv1.SubjectAccessReview
 }
 
 func (d *decisionSAR) Create(_ context.Context, sar *authzv1.SubjectAccessReview, _ metav1.CreateOptions) (*authzv1.SubjectAccessReview, error) {
@@ -191,6 +195,9 @@ func (d *decisionSAR) Create(_ context.Context, sar *authzv1.SubjectAccessReview
 	}
 	out := sar.DeepCopy()
 	out.Status.Allowed = d.allowed
+	if d.onlyVerbs != nil {
+		out.Status.Allowed = slices.Contains(d.onlyVerbs, sar.Spec.ResourceAttributes.Verb)
+	}
 	return out, nil
 }
 
@@ -219,6 +226,7 @@ func TestDelete(t *testing.T) {
 		{name: "other user, no SAR client", fake: &deleteFake{session: other}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
 		{name: "SAR is not asked about an empty owner", fake: &deleteFake{session: &zitadel.Session{ID: "s-1"}}, sar: &decisionSAR{allowed: true}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
 		{name: "other user, SAR denies", fake: &deleteFake{session: other}, sar: &decisionSAR{}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
+		{name: "other user, allowed to read but not delete", fake: &deleteFake{session: other}, sar: &decisionSAR{onlyVerbs: []string{"get", "list", "update"}}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
 		{name: "other user, SAR allows", fake: &deleteFake{session: other}, sar: &decisionSAR{allowed: true}, wantDelete: true},
 		{
 			name:    "other user, SAR errors",
@@ -266,15 +274,27 @@ func TestDelete(t *testing.T) {
 	}
 }
 
-func TestDeleteAsksMiloAboutTheOwner(t *testing.T) {
+func TestDeleteAsksMiloAboutTheOwnersSession(t *testing.T) {
 	f := &deleteFake{session: &zitadel.Session{ID: "s-1", UserID: "u-2"}}
 	sar := &decisionSAR{allowed: true}
 	r := &REST{Z: f, MiloSAR: sar}
-	ctx := request.WithUser(context.Background(), &user.DefaultInfo{Name: "staff", UID: "u-1"})
+	caller := &user.DefaultInfo{Name: "staff", UID: "u-1", Extra: map[string][]string{
+		"iam.miloapis.com/parent-api-group": {"iam.miloapis.com"},
+		"iam.miloapis.com/parent-type":      {"User"},
+		"iam.miloapis.com/parent-name":      {"u-1"},
+	}}
+	ctx := request.WithUser(context.Background(), caller)
 	if _, _, err := r.Delete(ctx, "s-1", nil, nil); err != nil {
 		t.Fatalf("Delete() error: %v", err)
 	}
-	if sar.got == nil || sar.got.Spec.ResourceAttributes.Name != "u-2" {
-		t.Fatalf("SAR = %#v, want a review of get users/u-2", sar.got)
+	if sar.got == nil {
+		t.Fatal("no SubjectAccessReview was issued")
+	}
+	ra := sar.got.Spec.ResourceAttributes
+	if ra.Verb != "delete" || ra.Group != "identity.miloapis.com" || ra.Resource != "sessions" || ra.Name != "s-1" {
+		t.Fatalf("SAR attributes = %#v, want delete sessions/s-1 in identity.miloapis.com", ra)
+	}
+	if got := sar.got.Spec.Extra["iam.miloapis.com/parent-name"]; len(got) != 1 || got[0] != "u-2" {
+		t.Fatalf("SAR parent name = %v, want the owner u-2", got)
 	}
 }
