@@ -22,7 +22,7 @@ vars:
   # renovate: datasource=go depName=github.com/kyverno/chainsaw
   CHAINSAW_VERSION: v0.2.15
   # renovate: datasource=github-releases depName=golangci/golangci-lint
-  GOLANGCI_LINT_VERSION: v2.15.0
+  GOLANGCI_LINT_VERSION: v2.16.0
   ZITADEL_NAMESPACE: "zitadel-system"
   APP_NAMESPACE: "auth-provider-zitadel-system"
   CERTS_DIR: "certs"
