@@ -279,19 +279,22 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 	return &metav1.Status{Status: metav1.StatusSuccess, Code: http.StatusOK}, true, nil
 }
 
-// authorizeCrossUser applies the rule List uses for another user's sessions:
-// the caller must be allowed to `get iam.miloapis.com/users/<targetUID>`.
+// authorizeCrossUser lets a non-owner delete a session only when milo says the
+// caller may `delete identity.miloapis.com/sessions` for the owner. Deleting
+// changes the owner's state, so the `get` on the user that List accepts is not
+// enough. See utils.CanDeleteUserSession.
 func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, name, targetUID string) error {
 	if r.MiloSAR == nil {
 		return apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
 	}
-	allowed, err := utils.CanGetUser(ctx, r.MiloSAR, caller, targetUID)
+	allowed, err := utils.CanDeleteUserSession(ctx, r.MiloSAR, caller, name, targetUID)
 	if err != nil {
 		klog.ErrorS(err, "SubjectAccessReview against milo failed", "requestor", caller.GetUID(), "targetUID", targetUID)
 		return apierrors.NewInternalError(err)
 	}
 	if !allowed {
-		return apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
+		return apierrors.NewForbidden(sessionsGR, name,
+			errors.New("not owner, and not authorized to delete this user's sessions (requires delete on identity.miloapis.com/sessions)"))
 	}
 	return nil
 }
