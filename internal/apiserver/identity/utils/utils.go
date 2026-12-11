@@ -71,12 +71,15 @@ func CanGetUser(ctx context.Context, sar SubjectAccessReviewer, caller user.Info
 	if caller == nil {
 		return false, fmt.Errorf("no caller info in context")
 	}
+	if targetUID == "" {
+		return false, fmt.Errorf("no target user")
+	}
 	review, err := sar.Create(ctx, &authzv1.SubjectAccessReview{
 		Spec: authzv1.SubjectAccessReviewSpec{
 			User:   caller.GetName(),
 			UID:    caller.GetUID(),
 			Groups: caller.GetGroups(),
-			Extra:  toAuthzExtra(caller.GetExtra()),
+			Extra:  userParentExtra(caller, targetUID),
 			ResourceAttributes: &authzv1.ResourceAttributes{
 				Verb:     "get",
 				Group:    "iam.miloapis.com",
@@ -132,6 +135,19 @@ func CanCreatePasskeyRegistrationLink(ctx context.Context, sar SubjectAccessRevi
 		return false, fmt.Errorf("subjectaccessreview against milo: %w", err)
 	}
 	return review.Status.Allowed, nil
+}
+
+// userParentExtra returns the caller's extras with the target user as the
+// parent of the review.
+func userParentExtra(caller user.Info, targetUID string) map[string]authzv1.ExtraValue {
+	extra := toAuthzExtra(caller.GetExtra())
+	if extra == nil {
+		extra = map[string]authzv1.ExtraValue{}
+	}
+	extra["iam.miloapis.com/parent-api-group"] = authzv1.ExtraValue{"iam.miloapis.com"}
+	extra["iam.miloapis.com/parent-type"] = authzv1.ExtraValue{"User"}
+	extra["iam.miloapis.com/parent-name"] = authzv1.ExtraValue{targetUID}
+	return extra
 }
 
 // toAuthzExtra adapts user.Info.GetExtra() to the type expected by the
