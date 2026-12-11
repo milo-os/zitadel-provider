@@ -109,6 +109,26 @@ func TestSessionsListActiveContract(t *testing.T) {
 			wantNames: []string{"live", "no-expiry-recent"},
 		},
 		{
+			name:      "status.recent=true returns sessions created inside the window",
+			caller:    contractUserUID,
+			selector:  "status.recent=true",
+			wantCode:  http.StatusOK,
+			wantNames: []string{"expired", "live", "no-expiry-recent"},
+		},
+		{
+			name:      "status.recent=true with status.active=true needs both rules",
+			caller:    contractUserUID,
+			selector:  "status.recent=true,status.active=true",
+			wantCode:  http.StatusOK,
+			wantNames: []string{"live", "no-expiry-recent"},
+		},
+		{
+			name:     "status.recent!=true is rejected",
+			caller:   contractUserUID,
+			selector: "status.recent!=true",
+			wantCode: http.StatusBadRequest,
+		},
+		{
 			name:     "status.active!=true is rejected",
 			caller:   contractUserUID,
 			selector: "status.active!=true",

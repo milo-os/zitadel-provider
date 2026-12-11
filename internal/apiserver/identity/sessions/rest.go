@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/klog/v2"
@@ -36,13 +37,16 @@ import (
 // without the milo kubeconfig wired up and degrade gracefully.
 //
 // A `status.active=true` field selector limits the list to active sessions
-// (see isSessionActive). IdleWindow defaults to DefaultSessionIdleWindow and
-// Now to time.Now when unset.
+// (see isSessionActive). A `status.recent=true` field selector limits it to
+// sessions created within RecentWindow (see isSessionRecent). Both selectors
+// together apply both rules. IdleWindow defaults to DefaultSessionIdleWindow,
+// RecentWindow to DefaultSessionRecentWindow and Now to time.Now when unset.
 type REST struct {
-	Z          zitadel.API
-	MiloSAR    utils.SubjectAccessReviewer
-	IdleWindow time.Duration
-	Now        func() time.Time
+	Z            zitadel.API
+	MiloSAR      utils.SubjectAccessReviewer
+	IdleWindow   time.Duration
+	RecentWindow time.Duration
+	Now          func() time.Time
 }
 
 func (r *REST) now() time.Time {
@@ -57,6 +61,13 @@ func (r *REST) idleWindow() time.Duration {
 		return r.IdleWindow
 	}
 	return DefaultSessionIdleWindow
+}
+
+func (r *REST) recentWindow() time.Duration {
+	if r.RecentWindow > 0 {
+		return r.RecentWindow
+	}
+	return DefaultSessionRecentWindow
 }
 
 var _ rest.Scoper = &REST{}
@@ -117,10 +128,13 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	// status.userUID field selector targeting a different user UID, ask
 	// milo (via SAR) whether the caller can `get` that user; proceed iff
 	// allowed.
-	var activeOnly bool
+	var activeOnly, recentOnly bool
 	if options != nil {
 		var err error
 		if activeOnly, err = activeOnlyRequested(options.FieldSelector); err != nil {
+			return nil, apierrors.NewBadRequest(err.Error())
+		}
+		if recentOnly, err = recentOnlyRequested(options.FieldSelector); err != nil {
 			return nil, apierrors.NewBadRequest(err.Error())
 		}
 	}
@@ -155,7 +169,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 			uid = targetUID
 		}
 	}
-	klog.V(2).InfoS("Listing sessions", "uid", uid, "activeOnly", activeOnly)
+	klog.V(2).InfoS("Listing sessions", "uid", uid, "activeOnly", activeOnly, "recentOnly", recentOnly)
 
 	zs, err := r.Z.ListSessions(ctx, uid)
 	if err != nil {
@@ -166,6 +180,9 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	now := r.now()
 	if activeOnly {
 		zs = filterActiveSessions(zs, now, r.idleWindow())
+	}
+	if recentOnly {
+		zs = filterRecentSessions(zs, now, r.recentWindow())
 	}
 
 	out := &milov1alpha1.SessionList{
@@ -190,7 +207,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 			},
 		})
 	}
-	klog.V(3).InfoS("Listed sessions", "uid", uid, "activeOnly", activeOnly, "count", len(out.Items))
+	klog.V(3).InfoS("Listed sessions", "uid", uid, "activeOnly", activeOnly, "recentOnly", recentOnly, "count", len(out.Items))
 	return out, nil
 }
 
@@ -237,12 +254,49 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 		return nil, false, apierrors.NewUnauthorized("no user in context")
 	}
 	klog.V(2).InfoS("Deleting session", "name", name, "requestor", u.GetUID())
-	if err := r.Z.DeleteSession(ctx, u.GetUID(), name); err != nil {
+	s, err := r.Z.GetSession(ctx, name)
+	if err != nil {
+		klog.ErrorS(err, "Failed to get session before delete", "name", name)
+		return nil, false, translateErr(err, name)
+	}
+	if s.UserID == "" {
+		klog.V(1).InfoS("Forbidden: session has no owner", "name", name, "requestor", u.GetUID())
+		return nil, false, apierrors.NewForbidden(sessionsGR, name, errors.New("session has no owner"))
+	}
+	if s.UserID != u.GetUID() {
+		if err := r.authorizeCrossUser(ctx, u, name, s.UserID); err != nil {
+			if apierrors.IsForbidden(err) {
+				klog.V(1).InfoS("Forbidden: session not owned by user", "name", name, "owner", s.UserID, "requestor", u.GetUID())
+			}
+			return nil, false, err
+		}
+	}
+	if err := r.Z.DeleteSession(ctx, s.UserID, name); err != nil {
 		klog.ErrorS(err, "Failed to delete session", "name", name)
 		return nil, false, translateErr(err, name)
 	}
 	klog.V(1).InfoS("Deleted session", "name", name)
 	return &metav1.Status{Status: metav1.StatusSuccess, Code: http.StatusOK}, true, nil
+}
+
+// authorizeCrossUser lets a non-owner delete a session only when milo says the
+// caller may `delete identity.miloapis.com/sessions` for the owner. Deleting
+// changes the owner's state, so the `get` on the user that List accepts is not
+// enough. See utils.CanDeleteUserSession.
+func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, name, targetUID string) error {
+	if r.MiloSAR == nil {
+		return apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
+	}
+	allowed, err := utils.CanDeleteUserSession(ctx, r.MiloSAR, caller, name, targetUID)
+	if err != nil {
+		klog.ErrorS(err, "SubjectAccessReview against milo failed", "requestor", caller.GetUID(), "targetUID", targetUID)
+		return apierrors.NewInternalError(err)
+	}
+	if !allowed {
+		return apierrors.NewForbidden(sessionsGR, name,
+			errors.New("not owner, and not authorized to delete this user's sessions (requires delete on identity.miloapis.com/sessions)"))
+	}
+	return nil
 }
 
 func translateErr(err error, name string) error {

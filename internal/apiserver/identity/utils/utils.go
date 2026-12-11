@@ -1,6 +1,6 @@
 // Package utils contains the shared per-request authorization helpers for the
 // identity REST handlers — every point where a caller acts on a user other than
-// themselves. Two shapes use it:
+// themselves. Three shapes use it:
 //
 //   - Cross-user reads (sessions, useridentities, passkeys). The handlers are
 //     self-only by default; when a field selector names a different target user
@@ -10,8 +10,11 @@
 //     iff the caller can `create identity.miloapis.com/passkeyregistrationlinks`
 //     on the target user, with the parent context that scopes the grant to that
 //     user rather than the whole cluster. See CanCreatePasskeyRegistrationLink.
+//   - Ending another user's session (sessions). The delete is allowed iff the
+//     caller can `delete identity.miloapis.com/sessions` with the session's
+//     owner as the parent. See CanDeleteUserSession.
 //
-// Both verify with a SubjectAccessReview against the milo apiserver.
+// All of them verify with a SubjectAccessReview against the milo apiserver.
 //
 // Authorization is intentionally delegated to milo rather than checked
 // in-process: this apiserver runs behind milo's front-proxy with an
@@ -82,6 +85,60 @@ func CanGetUser(ctx context.Context, sar SubjectAccessReviewer, caller user.Info
 				Group:    "iam.miloapis.com",
 				Resource: "users",
 				Name:     targetUID,
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		return false, fmt.Errorf("subjectaccessreview against milo: %w", err)
+	}
+	return review.Status.Allowed, nil
+}
+
+// The user extras milo reads the parent of a request from. A grant bound to
+// that parent, or to every resource of the parent's kind, covers the request.
+const (
+	parentAPIGroupExtraKey = "iam.miloapis.com/parent-api-group"
+	parentKindExtraKey     = "iam.miloapis.com/parent-type"
+	parentNameExtraKey     = "iam.miloapis.com/parent-name"
+)
+
+// CanDeleteUserSession asks milo whether `caller` may delete the session
+// `sessionName`, which belongs to the user `ownerUID`. It is the gate for
+// ending someone else's session; the owner never needs it.
+//
+// The review asks for `delete identity.miloapis.com/sessions` with the owner
+// as the parent, so a role that grants it on every Session, on every User or
+// on that one User allows the delete.
+func CanDeleteUserSession(ctx context.Context, sar SubjectAccessReviewer, caller user.Info, sessionName, ownerUID string) (bool, error) {
+	if sar == nil {
+		return false, fmt.Errorf("no SubjectAccessReviewer configured")
+	}
+	if caller == nil {
+		return false, fmt.Errorf("no caller info in context")
+	}
+	if ownerUID == "" {
+		return false, fmt.Errorf("no session owner to authorize against")
+	}
+
+	extra := toAuthzExtra(caller.GetExtra())
+	if extra == nil {
+		extra = map[string]authzv1.ExtraValue{}
+	}
+	extra[parentAPIGroupExtraKey] = authzv1.ExtraValue{"iam.miloapis.com"}
+	extra[parentKindExtraKey] = authzv1.ExtraValue{"User"}
+	extra[parentNameExtraKey] = authzv1.ExtraValue{ownerUID}
+
+	review, err := sar.Create(ctx, &authzv1.SubjectAccessReview{
+		Spec: authzv1.SubjectAccessReviewSpec{
+			User:   caller.GetName(),
+			UID:    caller.GetUID(),
+			Groups: caller.GetGroups(),
+			Extra:  extra,
+			ResourceAttributes: &authzv1.ResourceAttributes{
+				Verb:     "delete",
+				Group:    "identity.miloapis.com",
+				Resource: "sessions",
+				Name:     sessionName,
 			},
 		},
 	}, metav1.CreateOptions{})
