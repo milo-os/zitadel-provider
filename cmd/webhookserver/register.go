@@ -57,11 +57,14 @@ type passkeyCodeMinter interface {
 
 // webhookDeps are the collaborators the endpoints are built from.
 type webhookDeps struct {
-	introspector   *token.Introspector
-	users          client.Reader
-	directClient   client.Client
-	allowedClients []string
-	newMinter      func(context.Context, *config.WebhookServerConfig) (passkeyCodeMinter, error)
+	introspector *token.Introspector
+	users        client.Reader
+
+	serviceAccountEmailSuffix string
+	machines                  *webhook.MachineConfirmer
+	directClient              client.Client
+	allowedClients            []string
+	newMinter                 func(context.Context, *config.WebhookServerConfig) (passkeyCodeMinter, error)
 }
 
 // newRecoveryMinter builds the recovery endpoint's Zitadel client from the service
@@ -85,6 +88,30 @@ func newRecoveryMinter(ctx context.Context, cfg *config.WebhookServerConfig) (pa
 	})
 }
 
+// newMachineConfirmer builds the Zitadel client TokenReview uses to confirm that
+// a ServiceAccount-shaped subject is a machine. Without one nothing is confirmed,
+// and those tokens keep the human email verdict.
+func newMachineConfirmer(ctx context.Context, log logr.Logger, cfg *config.WebhookServerConfig) *webhook.MachineConfirmer {
+	if cfg.ZitadelServiceAccountKey == "" {
+		log.Info("No --zitadel-service-account-key; ServiceAccount tokens keep the human email verdict")
+		return nil
+	}
+	if err := validateServiceAccountKey(cfg.ZitadelServiceAccountKey); err != nil {
+		log.Error(err, "ServiceAccount tokens keep the human email verdict")
+		return nil
+	}
+	sdk, err := zitadel.NewSDK(ctx, zitadel.SDKConfig{
+		Domain:  cfg.ZitadelDomain,
+		Issuer:  cfg.ZitadelDomain,
+		KeyPath: cfg.ZitadelServiceAccountKey,
+	})
+	if err != nil {
+		log.Error(err, "Could not build the Zitadel client; ServiceAccount tokens keep the human email verdict")
+		return nil
+	}
+	return webhook.NewMachineConfirmer(sdk)
+}
+
 // registerEndpoints wires up every route. It must not fail: a recovery endpoint that
 // cannot be built is logged and left unregistered so TokenReview keeps serving.
 func registerEndpoints(
@@ -96,7 +123,7 @@ func registerEndpoints(
 ) {
 	reg = shutdownSafeRegistrar{reg}
 
-	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users)
+	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users, deps.serviceAccountEmailSuffix, deps.machines)
 	reg.Register(webhookv1.Endpoint, webhookv1)
 
 	if cfg.EmailVerificationTemplate != "" {

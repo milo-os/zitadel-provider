@@ -62,6 +62,8 @@ func NewAuthenticationWebhookServerCommand(globalConfig *config.GlobalConfig) *c
 	cmd.Flags().DurationVar(&cfg.JwtRefreshBefore, "jwt-refresh-before", 5*time.Minute, "Leeway before JWT expiry to consider cache invalid and force refresh (e.g., 5m)")
 
 	// Metrics and probe flags.
+	cmd.Flags().StringVar(&cfg.ServiceAccountEmailSuffix, "service-account-email-suffix", "identity.miloapis.com",
+		"Domain suffix of ServiceAccount email addresses; must match the controller's --email-address-suffix")
 	cmd.Flags().StringVar(&cfg.MetricsBindAddress, "metrics-bind-address", ":8080", "address the metrics endpoint binds to")
 	cmd.Flags().StringVar(&cfg.HealthProbeBindAddress, "health-probe-bind-address", ":8081",
 		"address the probe endpoint binds to; /readyz answers once the webhook server serves, /healthz while the process runs")
@@ -227,6 +229,9 @@ func runWebhookServer(cfg *config.WebhookServerConfig) error {
 		directClient:   directClient,
 		allowedClients: allowedClients,
 		newMinter:      newRecoveryMinter,
+
+		serviceAccountEmailSuffix: cfg.ServiceAccountEmailSuffix,
+		machines:                  newMachineConfirmer(ctx, log, cfg),
 	})
 
 	log.Info("Starting manager")
