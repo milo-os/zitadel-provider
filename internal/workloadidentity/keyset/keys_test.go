@@ -20,6 +20,13 @@ func rsaModulus(bytesLong int) string {
 	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xc5}, bytesLong))
 }
 
+// evenRSAModulus is rsaModulus with its low bit cleared, so parity is the only difference.
+func evenRSAModulus(bytesLong int) string {
+	n := bytes.Repeat([]byte{0xc5}, bytesLong)
+	n[len(n)-1] &^= 1
+	return base64.RawURLEncoding.EncodeToString(n)
+}
+
 // rsaKey is an RSA key with modulus n and exponent e, both base64url.
 func rsaKey(n, e string) string {
 	return fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":%q}`, n, e)
@@ -50,6 +57,7 @@ func TestUsableKeys(t *testing.T) {
 		{"an 8192-bit RSA key", rsaKey(rsaModulus(1024), "AQAB"), true, ""},
 		{"an 8200-bit RSA key", rsaKey(rsaModulus(1025), "AQAB"), false, "2048 to 8192 bits"},
 		{"a 2040-bit modulus padded to 256 bytes", rsaKey(base64.RawURLEncoding.EncodeToString(append([]byte{0}, bytes.Repeat([]byte{0xc5}, 255)...)), "AQAB"), false, "2048 to 8192 bits"},
+		{"an even RSA modulus", rsaKey(evenRSAModulus(256), "AQAB"), false, "modulus must be odd"},
 		{"an even RSA exponent", rsaKey(rsaModulus(256), "Ag"), false, "exponent must be odd"},
 		{"an RSA exponent of 1", rsaKey(rsaModulus(256), "AQ"), false, "exponent must be odd"},
 		{"an RSA exponent over 31 bits", rsaKey(rsaModulus(256), "gAAAAQ"), false, "exponent must be odd"},
