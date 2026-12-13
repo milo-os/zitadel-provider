@@ -1,0 +1,464 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: serviceaccount-project-suspension
+spec:
+  # A project suspension must override every decision the customer makes about
+  # a ServiceAccount, and hand control back when it lifts. The controller
+  # compares the effective state with the machine user's actual state in
+  # Zitadel on every reconcile, and reports Ready only once they agree.
+  #
+  # Milo marks each ServiceAccount of a suspended project with a Suspended
+  # condition and never touches spec.state. Milo is not running here, so the
+  # test sets and removes that condition itself, the way Milo would.
+  #
+  # Four ServiceAccounts, one per customer decision:
+  #   suspension-keeps-active      Active the whole time, toggled during the suspension
+  #   suspension-keeps-inactive    Inactive the whole time, toggled during the suspension
+  #   suspension-enabled-during    Inactive, set to Active during the suspension
+  #   suspension-disabled-during   Active, set to Inactive during the suspension
+  #
+  # 1. Before the suspension, each Zitadel user follows spec.state.
+  # 2. Suspending the project deactivates all four, leaving spec.state alone.
+  # 3. Nothing the customer does to spec.state reactivates them.
+  # 4. A user reactivated directly in Zitadel during the suspension, while
+  #    status.state already says Inactive, is deactivated again.
+  # 5. Lifting the suspension applies the customer's latest spec.state.
+  # 6. Drift after the lift is corrected towards the customer's choice.
+  # 7. A new suspension deactivates them again, including the ones just reactivated.
+  timeouts:
+    assert: 60s
+    exec: 120s
+
+  steps:
+  - name: before-suspension-follows-spec-state
+    try:
+      - apply:
+          file: resources/*.yaml
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            status:
+              state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-disabled-during
+            status:
+              state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            wait_for USER_STATE_ACTIVE suspension-keeps-active suspension-disabled-during
+            wait_for USER_STATE_INACTIVE suspension-keeps-inactive suspension-enabled-during
+  - name: suspension-deactivates-every-account
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            for name in suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during; do
+              suspend "$name"
+            done
+      # status.state reports what Zitadel holds; spec.state keeps the customer's choice.
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-disabled-during
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            wait_for USER_STATE_INACTIVE \
+              suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during
+  - name: customer-changes-do-not-override-the-suspension
+    try:
+      # Try to bring an inactive account back.
+      - patch:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Active
+      # Turn an active account off; this must stick after the suspension lifts.
+      - patch:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-disabled-during
+            spec:
+              state: Inactive
+      # Toggle the other two and land back on their original choice. Each
+      # change is a reconcile that must not reactivate them.
+      - patch:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Inactive
+      - patch:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Active
+      - patch:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+      - patch:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Inactive
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-disabled-during
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            holds 30 USER_STATE_INACTIVE \
+              suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during
+  - name: drift-during-the-suspension-is-deactivated-again
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            # status.state already says Inactive for both. Reactivate them in Zitadel
+            # behind the controller's back: a controller that compared with status.state
+            # would skip them and keep reporting Ready.
+            zitadel_set reactivate suspension-keeps-active
+            zitadel_set reactivate suspension-enabled-during
+            wait_for USER_STATE_ACTIVE suspension-keeps-active suspension-enabled-during
+
+            nudge suspension-keeps-active
+            nudge suspension-enabled-during
+            wait_for USER_STATE_INACTIVE suspension-keeps-active suspension-enabled-during
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            holds 10 USER_STATE_INACTIVE suspension-keeps-active suspension-enabled-during
+  - name: lifting-the-suspension-applies-the-latest-customer-choice
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            for name in suspension-keeps-active suspension-keeps-inactive suspension-enabled-during suspension-disabled-during; do
+              lift "$name"
+            done
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Active
+            status:
+              state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-disabled-during
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            # The customer's Active choice, old or made during the suspension, is restored.
+            wait_for USER_STATE_ACTIVE suspension-keeps-active suspension-enabled-during
+            # The customer's Inactive choice, old or made during the suspension, is kept.
+            holds 20 USER_STATE_INACTIVE suspension-keeps-inactive suspension-disabled-during
+  - name: drift-after-the-lift-follows-the-customer-choice
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            # Push each account away from the customer's choice directly in Zitadel.
+            zitadel_set deactivate suspension-keeps-active
+            zitadel_set reactivate suspension-keeps-inactive
+            wait_for USER_STATE_INACTIVE suspension-keeps-active
+            wait_for USER_STATE_ACTIVE suspension-keeps-inactive
+
+            nudge suspension-keeps-active
+            nudge suspension-keeps-inactive
+            wait_for USER_STATE_ACTIVE suspension-keeps-active
+            wait_for USER_STATE_INACTIVE suspension-keeps-inactive
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Active
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-inactive
+            spec:
+              state: Inactive
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+  - name: a-new-suspension-deactivates-again
+    try:
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            suspend suspension-keeps-active
+            suspend suspension-enabled-during
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-keeps-active
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - assert:
+          resource:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: ServiceAccount
+            metadata:
+              name: suspension-enabled-during
+            spec:
+              state: Active
+            status:
+              state: Inactive
+              # Ready only once Zitadel holds the effective state.
+              "(conditions[?type == 'Ready'] | [0].status)": "True"
+              "(conditions[?type == 'Ready'] | [0].reason)": Reconciled
+      - script:
+          content: |
+            set -e
+            . ./helpers.sh
+            wait_for USER_STATE_INACTIVE suspension-keeps-active suspension-enabled-during
