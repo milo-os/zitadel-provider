@@ -23,7 +23,7 @@ func Install(s *runtime.Scheme) {
 		},
 		func(label, value string) (string, string, error) {
 			switch label {
-			case "spec.serviceAccountUserName", "metadata.name":
+			case "spec.serviceAccountUserName", "metadata.name", "metadata.namespace":
 				return label, value, nil
 			default:
 				return "", "", nil

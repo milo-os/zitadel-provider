@@ -89,10 +89,7 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 			defer klog.Flush()
 			log.Info("Starting API server")
 
-			scheme := runtime.NewScheme()
-			identityinstall.Install(scheme)
-			miloidentity.Install(scheme)
-			_ = clientgoscheme.AddToScheme(scheme)
+			scheme := newScheme()
 
 			codecs := serializer.NewCodecFactory(scheme)
 
@@ -291,4 +288,16 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 	cmd.Flags().AddGoFlagSet(goFS)
 
 	return cmd
+}
+
+// newScheme builds the scheme the apiserver serves. AddFieldLabelConversionFunc
+// replaces any earlier func for the same kind, so the provider's install must
+// run after Milo's: otherwise Milo's Session func wins and status.active is
+// dropped before the List handler sees it.
+func newScheme() *runtime.Scheme {
+	scheme := runtime.NewScheme()
+	miloidentity.Install(scheme)
+	identityinstall.Install(scheme)
+	_ = clientgoscheme.AddToScheme(scheme)
+	return scheme
 }

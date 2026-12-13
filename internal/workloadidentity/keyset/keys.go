@@ -44,8 +44,8 @@ type jwk struct {
 
 // UsableKeys returns the keys of a JSON Web Key Set that a token verifier can use, as a compact key set
 // in their original order, and a reason for each key it left out. A key is usable when it is an Ed25519
-// key (EdDSA), a P-256 key on the curve (ES256), or an RSA key of 2048 to 8192 bits whose exponent is odd,
-// at least 3 and fits in 31 bits (RS256); its "use" is "sig" or absent; its "alg", when present, names
+// key (EdDSA), a P-256 key on the curve (ES256), or an RSA key with an odd modulus of 2048 to 8192 bits and
+// an exponent that is odd, at least 3 and fits in 31 bits (RS256); its "use" is "sig" or absent; its "alg", when present, names
 // that algorithm; and it has a "kid" no other usable key has. A key that carries private key material is
 // left out, so it is never published. Each kept key is published with its public members only, in their
 // original order. An error means the document is not a key set at all.
@@ -174,8 +174,13 @@ func unusable(key jwk) string {
 		if exponent := new(big.Int).SetBytes(e); exponent.BitLen() > 31 || exponent.Cmp(big.NewInt(3)) < 0 || exponent.Bit(0) == 0 {
 			return "an RSA key's exponent must be odd, at least 3, and fit in 31 bits"
 		}
-		if bits := new(big.Int).SetBytes(decoded(key.N)).BitLen(); bits < minRSABits || bits > maxRSABits {
+		modulus := new(big.Int).SetBytes(decoded(key.N))
+		if bits := modulus.BitLen(); bits < minRSABits || bits > maxRSABits {
 			return fmt.Sprintf("an RSA key must have %d to %d bits", minRSABits, maxRSABits)
+		}
+		if modulus.Bit(0) == 0 {
+			// No RSA modulus is even, and a verifier refuses every signature under one.
+			return "an RSA key's modulus must be odd"
 		}
 		algorithm = "RS256"
 	default:
