@@ -2,7 +2,6 @@ package sessions
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -225,8 +224,8 @@ func (r *REST) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runt
 		return nil, translateErr(err, name)
 	}
 	if s.UserID != uid {
-		klog.V(1).InfoS("Forbidden: session not owned by user", "name", name, "owner", s.UserID, "requestor", uid)
-		return nil, apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
+		klog.V(1).InfoS("Session not owned by user", "name", name, "owner", s.UserID, "requestor", uid)
+		return nil, apierrors.NewNotFound(sessionsGR, name)
 	}
 	klog.V(3).InfoS("Got session", "name", name, "owner", s.UserID)
 	return &milov1alpha1.Session{
@@ -260,13 +259,13 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 		return nil, false, translateErr(err, name)
 	}
 	if s.UserID == "" {
-		klog.V(1).InfoS("Forbidden: session has no owner", "name", name, "requestor", u.GetUID())
-		return nil, false, apierrors.NewForbidden(sessionsGR, name, errors.New("session has no owner"))
+		klog.V(1).InfoS("Session has no owner", "name", name, "requestor", u.GetUID())
+		return nil, false, apierrors.NewNotFound(sessionsGR, name)
 	}
 	if s.UserID != u.GetUID() {
 		if err := r.authorizeCrossUser(ctx, u, name, s.UserID); err != nil {
-			if apierrors.IsForbidden(err) {
-				klog.V(1).InfoS("Forbidden: session not owned by user", "name", name, "owner", s.UserID, "requestor", u.GetUID())
+			if apierrors.IsNotFound(err) {
+				klog.V(1).InfoS("Session not owned by user", "name", name, "owner", s.UserID, "requestor", u.GetUID())
 			}
 			return nil, false, err
 		}
@@ -285,7 +284,7 @@ func (r *REST) Delete(ctx context.Context, name string, _ rest.ValidateObjectFun
 // enough. See utils.CanDeleteUserSession.
 func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, name, targetUID string) error {
 	if r.MiloSAR == nil {
-		return apierrors.NewForbidden(sessionsGR, name, errors.New("not owner"))
+		return apierrors.NewNotFound(sessionsGR, name)
 	}
 	allowed, err := utils.CanDeleteUserSession(ctx, r.MiloSAR, caller, name, targetUID)
 	if err != nil {
@@ -293,8 +292,7 @@ func (r *REST) authorizeCrossUser(ctx context.Context, caller user.Info, name, t
 		return apierrors.NewInternalError(err)
 	}
 	if !allowed {
-		return apierrors.NewForbidden(sessionsGR, name,
-			errors.New("not owner, and not authorized to delete this user's sessions (requires delete on identity.miloapis.com/sessions)"))
+		return apierrors.NewNotFound(sessionsGR, name)
 	}
 	return nil
 }
