@@ -223,10 +223,10 @@ func TestDelete(t *testing.T) {
 			fake:    &deleteFake{getErr: status.Error(codes.Unavailable, "down")},
 			wantErr: apierrors.IsServiceUnavailable,
 		},
-		{name: "other user, no SAR client", fake: &deleteFake{session: other}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
-		{name: "SAR is not asked about an empty owner", fake: &deleteFake{session: &zitadel.Session{ID: "s-1"}}, sar: &decisionSAR{allowed: true}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
-		{name: "other user, SAR denies", fake: &deleteFake{session: other}, sar: &decisionSAR{}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
-		{name: "other user, allowed to read but not delete", fake: &deleteFake{session: other}, sar: &decisionSAR{onlyVerbs: []string{"get", "list", "update"}}, wantErr: apierrors.IsForbidden, wantName: "s-1"},
+		{name: "other user, no SAR client", fake: &deleteFake{session: other}, wantErr: apierrors.IsNotFound, wantName: "s-1"},
+		{name: "SAR is not asked about an empty owner", fake: &deleteFake{session: &zitadel.Session{ID: "s-1"}}, sar: &decisionSAR{allowed: true}, wantErr: apierrors.IsNotFound, wantName: "s-1"},
+		{name: "other user, SAR denies", fake: &deleteFake{session: other}, sar: &decisionSAR{}, wantErr: apierrors.IsNotFound, wantName: "s-1"},
+		{name: "other user, allowed to read but not delete", fake: &deleteFake{session: other}, sar: &decisionSAR{onlyVerbs: []string{"get", "list", "update"}}, wantErr: apierrors.IsNotFound, wantName: "s-1"},
 		{name: "other user, SAR allows", fake: &deleteFake{session: other}, sar: &decisionSAR{allowed: true}, wantDelete: true},
 		{
 			name:    "other user, SAR errors",
@@ -269,6 +269,34 @@ func TestDelete(t *testing.T) {
 			}
 			if tt.name == "SAR is not asked about an empty owner" && tt.sar.got != nil {
 				t.Errorf("SAR was asked about %#v for a session with no owner", tt.sar.got.Spec.ResourceAttributes)
+			}
+		})
+	}
+}
+
+func TestGetAnswersNotFoundForAnotherUsersSession(t *testing.T) {
+	tests := []struct {
+		name    string
+		session *zitadel.Session
+		wantErr func(error) bool
+	}{
+		{name: "own session", session: &zitadel.Session{ID: "s-1", UserID: "u-1"}},
+		{name: "other user's session", session: &zitadel.Session{ID: "s-1", UserID: "u-2"}, wantErr: apierrors.IsNotFound},
+		{name: "session with no owner", session: &zitadel.Session{ID: "s-1"}, wantErr: apierrors.IsNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &REST{Z: &deleteFake{session: tt.session}}
+			ctx := request.WithUser(context.Background(), &user.DefaultInfo{Name: "caller", UID: "u-1"})
+			_, err := r.Get(ctx, "s-1", nil)
+			if tt.wantErr == nil {
+				if err != nil {
+					t.Fatalf("Get() error: %v", err)
+				}
+				return
+			}
+			if err == nil || !tt.wantErr(err) {
+				t.Fatalf("err = %v, want NotFound", err)
 			}
 		})
 	}
