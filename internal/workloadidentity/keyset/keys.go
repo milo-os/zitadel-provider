@@ -24,7 +24,9 @@ var base64url = base64.RawURLEncoding.Strict()
 var publicMembers = map[string]bool{"kty": true, "kid": true, "use": true, "alg": true, "crv": true,
 	"x": true, "y": true, "n": true, "e": true}
 
-// privateMembers are the JSON Web Key members that hold private key material (RFC 7518 section 6).
+// privateMembers are the JSON Web Key members that hold private key material (RFC 7518 section 6). They are
+// matched in any letter case: a member such as "D" most likely holds private key material under a misspelled
+// name, so its owner is told to rotate the key.
 var privateMembers = map[string]bool{"d": true, "p": true, "q": true, "dp": true, "dq": true, "qi": true,
 	"oth": true, "k": true}
 
@@ -127,8 +129,8 @@ func publicPart(raw json.RawMessage) (json.RawMessage, string) {
 			return nil, fmt.Sprintf("member %.64q appears twice", name)
 		}
 		names[name] = true
-		if privateMembers[name] {
-			return nil, fmt.Sprintf("it carries the private key member %q, so it is not published; "+
+		if isPrivate(name) {
+			return nil, fmt.Sprintf("it carries the private key member %.64q, so it is not published; "+
 				"remove it from the key set and rotate the key", name)
 		}
 		if member, ok := caseVariant(name); ok {
@@ -160,6 +162,16 @@ func caseVariant(name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// isPrivate reports whether name is a private JWK member's, in any letter case.
+func isPrivate(name string) bool {
+	for member := range privateMembers {
+		if strings.EqualFold(name, member) {
+			return true
+		}
+	}
+	return false
 }
 
 // kidOf returns a key's "kid" member, read by its exact name, for a reason that names the key.

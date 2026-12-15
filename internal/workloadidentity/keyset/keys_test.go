@@ -79,6 +79,11 @@ func TestUsableKeys(t *testing.T) {
 		{"a key with a private member", ed("k1", `,"d":"AA"`), false, `private key member "d"`},
 		{"a private member under an escaped name", ed("k1", `,"\u0064":"AA"`), false, `private key member "d"`},
 		{"an RSA key with other primes", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB","oth":[]}`, rsaModulus(256)), false, `private key member "oth"`},
+		// A private member's name in another letter case most likely still holds private key material, so the
+		// owner is told to rotate the key.
+		{"a private member in upper case", ed("k1", `,"D":"AA"`), false, `private key member "D"`},
+		{"an RSA key with a mixed-case private member", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB","Dq":"AA"}`, rsaModulus(256)), false, `private key member "Dq"`},
+		{"a private member written with the Kelvin sign", ed("k1", `,"\u212a":"AA"`), false, "private key member"},
 		{"a member that appears twice", ed("k1", `,"x":"AA"`), false, `member "x" appears twice`},
 		// JWK member names are case-sensitive (RFC 7517), while Go's JSON decoding matches them in any case. A key
 		// with a member that differs from a JWK member only in letter case is left out, so a key is never checked
