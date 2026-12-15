@@ -80,6 +80,15 @@ func TestUsableKeys(t *testing.T) {
 		{"a private member under an escaped name", ed("k1", `,"\u0064":"AA"`), false, `private key member "d"`},
 		{"an RSA key with other primes", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB","oth":[]}`, rsaModulus(256)), false, `private key member "oth"`},
 		{"a member that appears twice", ed("k1", `,"x":"AA"`), false, `member "x" appears twice`},
+		// JWK member names are case-sensitive (RFC 7517), while Go's JSON decoding matches them in any case. A key
+		// with a member that differs from a JWK member only in letter case is left out, so a key is never checked
+		// under one name and published under another.
+		{"a modulus repeated in upper case", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":"AQ","N":%q,"e":"AQAB"}`, rsaModulus(256)), false, `member "N" differs from the JWK member "n" only in letter case`},
+		{"a kid repeated in upper case", ed("k1", `,"KID":"k2"`), false, `member "KID" differs from the JWK member "kid" only in letter case`},
+		{"an upper-case X beside x", ed("k1", `,"X":"AA"`), false, `member "X" differs from the JWK member "x"`},
+		{"an upper-case X alone", fmt.Sprintf(`{"kty":"OKP","crv":"Ed25519","kid":"k1","X":%q}`, edX), false, `member "X" differs from the JWK member "x"`},
+		{"a kid written with the Kelvin sign", ed("k1", `,"\u212aid":"k2"`), false, `differs from the JWK member "kid"`},
+		{"a use written with a long s", ed("k1", `,"u\u017fe":"sig"`), false, `differs from the JWK member "use"`},
 	}
 	// A usable key is published unchanged, except for these, which lose members a verifier does not read.
 	published := map[string]string{
@@ -108,6 +117,11 @@ func TestUsableKeys(t *testing.T) {
 				_ = json.Compact(&compact, []byte(want))
 				if string(got.Keys[0]) != compact.String() {
 					t.Fatalf("published %s; want %s", got.Keys[0], compact.String())
+				}
+				// What is published passes the same checks unchanged.
+				again, more, err := UsableKeys(set)
+				if err != nil || again != set || len(more) != 0 {
+					t.Fatalf("checking the published set again gave %s, %v, %v; want it unchanged", again, more, err)
 				}
 				return
 			}
@@ -144,5 +158,9 @@ func TestUsableKeysRefusesADocumentThatIsNotAKeySet(t *testing.T) {
 	set, dropped, err := UsableKeys(`{"keys":[]}`)
 	if err != nil || set != `{"keys":[]}` || len(dropped) != 0 {
 		t.Fatalf("an empty set gave %q, %v, %v", set, dropped, err)
+	}
+	ed := fmt.Sprintf(`{"kty":"OKP","crv":"Ed25519","kid":"k1","x":%q}`, edX)
+	if _, _, err := UsableKeys(`{"KEYS":[` + ed + `]}`); err == nil || !strings.Contains(err.Error(), "letter case") {
+		t.Fatalf("a set under \"KEYS\" gave %v; want it refused for its letter case", err)
 	}
 }

@@ -48,34 +48,46 @@ type jwk struct {
 // an exponent that is odd, at least 3 and fits in 31 bits (RS256); its "use" is "sig" or absent; its "alg", when present, names
 // that algorithm; and it has a "kid" no other usable key has. A key that carries private key material is
 // left out, so it is never published. Each kept key is published with its public members only, in their
-// original order. An error means the document is not a key set at all.
+// original order, and the checks read the key as published. Member names are matched exactly, as JSON Web
+// Keys define them: a key with a member whose name differs from a JWK member only in letter case is left out.
+// An error means the document is not a key set at all.
 func UsableKeys(document string) (string, []string, error) {
-	var set struct {
-		Keys []json.RawMessage `json:"keys"`
-	}
-	if err := json.Unmarshal([]byte(document), &set); err != nil {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(document), &members); err != nil {
 		return "", nil, fmt.Errorf("not a JSON Web Key Set: %w", err)
+	}
+	for name := range members {
+		if name != "keys" && strings.EqualFold(name, "keys") {
+			return "", nil, fmt.Errorf("not a JSON Web Key Set: member %.64q differs from \"keys\" only in letter case", name)
+		}
+	}
+	var keys []json.RawMessage
+	if raw, ok := members["keys"]; ok {
+		if err := json.Unmarshal(raw, &keys); err != nil {
+			return "", nil, fmt.Errorf("not a JSON Web Key Set: %w", err)
+		}
 	}
 	kept := []json.RawMessage{}
 	seen := map[string]bool{}
 	var dropped []string
-	for i, raw := range set.Keys {
-		var key jwk
-		if err := json.Unmarshal(raw, &key); err != nil {
-			dropped = append(dropped, fmt.Sprintf("key %d: not a JSON object", i))
-			continue
-		}
+	for i, raw := range keys {
 		public, reason := publicPart(raw)
 		if reason != "" {
-			dropped = append(dropped, fmt.Sprintf("key %d (kid %q): %s", i, key.Kid, reason))
+			dropped = append(dropped, fmt.Sprintf("key %d (kid %.64q): %s", i, kidOf(raw), reason))
+			continue
+		}
+		// Check the key as it is published.
+		var key jwk
+		if err := json.Unmarshal(public, &key); err != nil {
+			dropped = append(dropped, fmt.Sprintf("key %d (kid %.64q): a member has the wrong type", i, kidOf(raw)))
 			continue
 		}
 		if reason := unusable(key); reason != "" {
-			dropped = append(dropped, fmt.Sprintf("key %d (kid %q): %s", i, key.Kid, reason))
+			dropped = append(dropped, fmt.Sprintf("key %d (kid %.64q): %s", i, key.Kid, reason))
 			continue
 		}
 		if seen[key.Kid] {
-			dropped = append(dropped, fmt.Sprintf("key %d (kid %q): kid is not unique", i, key.Kid))
+			dropped = append(dropped, fmt.Sprintf("key %d (kid %.64q): kid is not unique", i, key.Kid))
 			continue
 		}
 		seen[key.Kid] = true
@@ -91,7 +103,8 @@ func UsableKeys(document string) (string, []string, error) {
 }
 
 // publicPart returns a key's public members, compact and in their original order, or a reason to leave the
-// key out: it carries private key material, or a member appears twice.
+// key out: it carries private key material, a member appears twice, or a member's name differs from a JWK
+// member's only in letter case.
 func publicPart(raw json.RawMessage) (json.RawMessage, string) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
@@ -111,12 +124,15 @@ func publicPart(raw json.RawMessage) (json.RawMessage, string) {
 			return nil, "not a JSON object"
 		}
 		if names[name] {
-			return nil, fmt.Sprintf("member %q appears twice", name)
+			return nil, fmt.Sprintf("member %.64q appears twice", name)
 		}
 		names[name] = true
 		if privateMembers[name] {
 			return nil, fmt.Sprintf("it carries the private key member %q, so it is not published; "+
 				"remove it from the key set and rotate the key", name)
+		}
+		if member, ok := caseVariant(name); ok {
+			return nil, fmt.Sprintf("member %.64q differs from the JWK member %q only in letter case", name, member)
 		}
 		if !publicMembers[name] || string(value) == "null" {
 			continue
@@ -133,6 +149,28 @@ func publicPart(raw json.RawMessage) (json.RawMessage, string) {
 	}
 	out.WriteByte('}')
 	return out.Bytes(), ""
+}
+
+// caseVariant returns the public JWK member that name differs from only in letter case, as Go's JSON decoding
+// would match it.
+func caseVariant(name string) (string, bool) {
+	for member := range publicMembers {
+		if name != member && strings.EqualFold(name, member) {
+			return member, true
+		}
+	}
+	return "", false
+}
+
+// kidOf returns a key's "kid" member, read by its exact name, for a reason that names the key.
+func kidOf(raw json.RawMessage) string {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) != nil {
+		return ""
+	}
+	var kid string
+	_ = json.Unmarshal(members["kid"], &kid)
+	return kid
 }
 
 // unusable says why a key cannot verify tokens, or returns "" when it can.
