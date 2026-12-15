@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 )
@@ -14,11 +15,16 @@ import (
 type fakeZitadelUsers struct {
 	machines map[string]bool
 	fail     map[string]bool
+	hang     map[string]bool
 	calls    atomic.Int32
 }
 
-func (f *fakeZitadelUsers) GetUserByID(_ context.Context, userID string) (*zitadel.User, error) {
+func (f *fakeZitadelUsers) GetUserByID(ctx context.Context, userID string) (*zitadel.User, error) {
 	f.calls.Add(1)
+	if f.hang[userID] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if f.fail[userID] {
 		return nil, errors.New("zitadel unavailable")
 	}
@@ -60,6 +66,18 @@ func TestMachineConfirmer(t *testing.T) {
 		}
 		if got := users.calls.Load(); got != 6 {
 			t.Fatalf("expected every unconfirmed answer to be re-read, got %d reads", got)
+		}
+	})
+
+	t.Run("gives up on a slow Zitadel", func(t *testing.T) {
+		m := NewMachineConfirmer(&fakeZitadelUsers{hang: map[string]bool{"slow": true}})
+		m.timeout = 50 * time.Millisecond
+		start := time.Now()
+		if m.IsMachine(ctx, "slow") {
+			t.Fatal("expected a lookup that timed out not to confirm a machine")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected the lookup to give up after its timeout, took %s", elapsed)
 		}
 	})
 

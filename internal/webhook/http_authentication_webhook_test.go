@@ -401,6 +401,17 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			expectEmailVerified:        ptr("false"),
 		},
 		{
+			name:                       "machine outside the ServiceAccount suffix keeps the verdict",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "machine-elsewhere", "email": "robot@example.com"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
+		},
+		{
 			// Fail closed: a state that cannot be read must never be reported
 			// as Approved.
 			name:                       "user lookup failure denies authentication",
@@ -521,7 +532,7 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 				})
 			}
 			machines := NewMachineConfirmer(&fakeZitadelUsers{
-				machines: map[string]bool{"sa-uid": true, "unprovisioned-human": false, "unverified-user": false, "unknown-user": false},
+				machines: map[string]bool{"sa-uid": true, "unprovisioned-human": false, "unverified-user": false, "unknown-user": false, "machine-elsewhere": true},
 				fail:     map[string]bool{"zitadel-unavailable": true},
 			})
 			if tc.noMachineConfirmer {
