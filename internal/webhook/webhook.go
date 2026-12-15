@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -16,7 +17,10 @@ type Webhook struct {
 }
 
 // NewAuthenticationWebhookV1 returns the TokenReview webhook.
-func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader) *Webhook {
+// serviceAccountEmailSuffix is the domain suffix the ServiceAccount controller
+// gives machine users' email addresses (--email-address-suffix there).
+// machines confirms such a subject with Zitadel; nil confirms none.
+func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader, serviceAccountEmailSuffix string, machines *MachineConfirmer) *Webhook {
 	return &Webhook{
 		Handler: HandlerFunc(func(ctx context.Context, request Request) Response {
 			log := logf.Log.WithName("authentication-webhook").WithValues()
@@ -56,11 +60,15 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.R
 				return Denied("failed to read the user's platform access state")
 			}
 
-			// Email presence is the human/machine discriminator, matching
-			// EffectiveUsername. nil leaves the key off for machine identities;
-			// see Allowed for why absence and false are not interchangeable.
+			// nil leaves the key off for machine identities; see Allowed for why
+			// absence and false are not interchangeable. ServiceAccounts carry a
+			// generated email, so an email alone does not make a human. A token
+			// with one is a machine only when Zitadel confirms the account type;
+			// the address and the missing Milo User just decide whether to ask.
+			isMachine := claims.Email == "" ||
+				(user == nil && isServiceAccountEmail(claims.Email, serviceAccountEmailSuffix) && machines.IsMachine(ctx, sub))
 			var emailVerified *bool
-			if claims.Email != "" {
+			if !isMachine {
 				verified := claims.EmailVerified
 				emailVerified = &verified
 			}
@@ -71,4 +79,14 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.R
 		}),
 		Endpoint: "/apis/authentication.k8s.io/v1/tokenreviews",
 	}
+}
+
+// isServiceAccountEmail reports whether email is in a ServiceAccount's
+// generated form, {name}@{project}.{suffix}.
+func isServiceAccountEmail(email, suffix string) bool {
+	if suffix == "" {
+		return false
+	}
+	_, domain, ok := strings.Cut(strings.ToLower(email), "@")
+	return ok && strings.HasSuffix(domain, "."+strings.ToLower(suffix))
 }

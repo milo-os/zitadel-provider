@@ -673,6 +673,7 @@ func (c *SDKClient) GetUserByID(ctx context.Context, userID string) (*User, erro
 		Email:           email,
 		State:           user.GetState().String(),
 		IsEmailVerified: isEmailVerified,
+		IsMachine:       user.GetMachine() != nil,
 	}
 	klog.V(2).Infof("GetUserByID: user id=%q found (username=%q)", result.ID, result.Username)
 	return result, nil

@@ -100,7 +100,7 @@ func TestGetUserByID(t *testing.T) {
 				State: userv2.UserState_USER_STATE_ACTIVE,
 				Type:  &userv2.User_Machine{Machine: &userv2.MachineUser{}},
 			},
-			want: User{ID: "m1", Username: "robot", State: "USER_STATE_ACTIVE"},
+			want: User{ID: "m1", Username: "robot", State: "USER_STATE_ACTIVE", IsMachine: true},
 		},
 	}
 
