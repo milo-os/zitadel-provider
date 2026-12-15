@@ -98,6 +98,31 @@ func TestEvaluateRefusals(t *testing.T) {
 	}
 }
 
+func TestEvaluateBoundsReadysMessage(t *testing.T) {
+	many := strings.TrimSuffix(strings.Repeat(`{},`, 1500), ",")
+	longKid := fmt.Sprintf(`{"kty":"OKP","crv":"Ed25519","kid":%q,"use":"enc","x":%q}`, strings.Repeat("k", 20000), edX)
+	cases := []struct{ name, keys, reason string }{
+		{"1,500 keys, none usable", many, "NoUsableKeys"},
+		{"a usable key, then 1,500 that aren't", edKey + "," + many, "KeysDropped"},
+		{"a kid of 20,000 characters", edKey + "," + longKid, "KeysDropped"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := inlineIssuer(`{"keys":[` + tc.keys + `]}`)
+			Evaluate(issuer, metav1.Now())
+			if c := condition(t, issuer, "Ready"); c.Reason != tc.reason || len(c.Message) > 2048 {
+				t.Fatalf("Ready = %s with a message of %d bytes; want %s, and at most 2048 bytes", c.Reason, len(c.Message), tc.reason)
+			}
+		})
+	}
+	issuer := inlineIssuer(`{"keys":[` + many + `]}`)
+	Evaluate(issuer, metav1.Now())
+	if m := condition(t, issuer, "Ready").Message; !strings.HasPrefix(m, `no usable key: key 0 (kid ""): no kid; key 1`) ||
+		!strings.HasSuffix(m, " more") {
+		t.Fatalf("Ready's message %q should list the first keys left out, then count the rest", m)
+	}
+}
+
 func TestEvaluateNamesAKeyWithPrivateKeyMaterial(t *testing.T) {
 	// The private member is a placeholder, not key material.
 	issuer := inlineIssuer(`{"keys":[` + edKey + `,{"kty":"OKP","crv":"Ed25519","kid":"k3","x":"AA","d":"c2VjcmV0"}]}`)
