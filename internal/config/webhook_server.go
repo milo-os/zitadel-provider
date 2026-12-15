@@ -72,6 +72,10 @@ type WebhookServerConfig struct {
 	// draws a startup warning; production sets it.
 	MailWebhookAllowedClientNames []string
 
+	// ServiceAccountEmailSuffix is the domain suffix of ServiceAccount email
+	// addresses, used to leave the email-verified verdict off machine tokens.
+	ServiceAccountEmailSuffix string
+
 	// ClientCAFile enables mTLS. Without it the endpoint would accept any caller that
 	// can reach the Service, so runWebhookServer refuses to start when either mail
 	// template is set and this is not.

@@ -137,6 +137,17 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 		setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerDisabledCondition, false, iamv1alpha1.WorkloadIdentityIssuerEnabledReason, "the issuer is enabled")
 	}
 
+	// publish sets the key set in status, moving its generation and fetch time only when it changes. Without a
+	// verified key set it is cleared, so status never holds keys the spec no longer verifies. A disabled issuer
+	// keeps its keys, with Ready false.
+	publish := func(keySet string) {
+		if keySet != status.KeySet {
+			status.KeySet = keySet
+			status.KeySetGeneration++
+			status.LastFetchTime = &now
+		}
+	}
+
 	ready, reason, message := false, "", ""
 	switch {
 	case issuer.Spec.OIDC != nil:
@@ -149,34 +160,62 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 		status.MaxTokenLifetime = &metav1.Duration{Duration: lifetime}
 
 		if oidc.JWKS.Source != iamv1alpha1.JWKSSourceInline {
+			publish("")
 			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerKeySourceNotSupportedReason, "fetching key sets is not supported yet; use an inline key set"
 			break
 		}
 		published, dropped, err := UsableKeys(oidc.JWKS.Inline)
 		if err != nil {
+			publish("")
 			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, err.Error()
 			break
 		}
-		if published != status.KeySet {
-			status.KeySet = published
-			status.KeySetGeneration++
-			status.LastFetchTime = &now
-		}
+		publish(published)
 		switch {
 		case published == `{"keys":[]}`:
-			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, "no usable key: "+strings.Join(dropped, "; ")
+			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, droppedMessage("no usable key: ", dropped)
 		case len(dropped) > 0:
-			ready, reason, message = true, iamv1alpha1.WorkloadIdentityIssuerKeysDroppedReason, "left out: "+strings.Join(dropped, "; ")
+			ready, reason, message = true, iamv1alpha1.WorkloadIdentityIssuerKeysDroppedReason, droppedMessage("left out: ", dropped)
 		default:
 			ready, reason, message = true, iamv1alpha1.WorkloadIdentityIssuerKeySetVerifiedReason, "the key set is verified"
 		}
 	default:
+		publish("")
 		ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, "spec.oidc is not set"
 	}
 	if issuer.Spec.Disabled {
 		ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerDisabledReason, "spec.disabled is set"
 	}
 	setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerReadyCondition, ready, reason, message)
+}
+
+// readyMessageBudget bounds Ready's message, well under the API's limit of 32,768 characters on a condition's
+// message, however many keys are left out.
+const readyMessageBudget = 2048
+
+// droppedMessage is prefix and the reasons keys were left out, as many as fit within readyMessageBudget, then a
+// count of the rest.
+func droppedMessage(prefix string, dropped []string) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	for i, reason := range dropped {
+		sep := ""
+		if i > 0 {
+			sep = "; "
+		}
+		// Keep room for the count of the keys after this one.
+		if b.Len()+len(sep)+len(reason)+len(fmt.Sprintf("; and %d more", len(dropped)-i-1)) > readyMessageBudget {
+			if i == 0 {
+				fmt.Fprintf(&b, "%d keys", len(dropped))
+			} else {
+				fmt.Fprintf(&b, "; and %d more", len(dropped)-i)
+			}
+			return b.String()
+		}
+		b.WriteString(sep)
+		b.WriteString(reason)
+	}
+	return b.String()
 }
 
 // setCondition sets one of the issuer's conditions for its current generation.

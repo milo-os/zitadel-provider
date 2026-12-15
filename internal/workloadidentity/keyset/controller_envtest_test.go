@@ -104,6 +104,20 @@ func TestControllerPublishesStatus(t *testing.T) {
 	if r := meta.FindStatusCondition(disabled.Status.Conditions, "Ready"); r.Status != metav1.ConditionFalse || r.Reason != "Disabled" {
 		t.Fatalf("Ready after disabling = %+v; want False, Disabled", r)
 	}
+
+	// An issuer with many unusable keys still gets its status: the API server refuses a condition message over
+	// 32,768 characters, so Ready's message must stay under it.
+	many := inlineIssuer(`{"keys":[` + strings.TrimSuffix(strings.Repeat(`{},`, 1500), ",") + `]}`)
+	many.Name, many.Generation = "idp-many", 0
+	if err := c.Create(ctx, many); err != nil {
+		t.Fatal(err)
+	}
+	gotMany := waitForStatus(t, c, many.Name, func(i *iamv1alpha1.WorkloadIdentityIssuer) bool {
+		return i.Status.ObservedGeneration == i.Generation && meta.FindStatusCondition(i.Status.Conditions, "Ready") != nil
+	})
+	if r := meta.FindStatusCondition(gotMany.Status.Conditions, "Ready"); r.Reason != "NoUsableKeys" || !strings.HasSuffix(r.Message, " more") {
+		t.Fatalf("Ready for 1,500 unusable keys = %s %q; want NoUsableKeys, counting the keys not listed", r.Reason, r.Message)
+	}
 }
 
 // waitForStatus reads the issuer until done holds, for up to a minute.
