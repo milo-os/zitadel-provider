@@ -2,13 +2,26 @@ package keyset
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
+	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
+
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 )
 
 func TestSetDomainVerifiedMatchesTheExactHost(t *testing.T) {
@@ -83,5 +96,62 @@ func TestVerifiedDomainHostsReadsVerifiedDomainsOnly(t *testing.T) {
 	hosts, err = verifiedDomainHosts(context.Background(), cl)
 	if err != nil || len(hosts) != 0 {
 		t.Fatalf("without the Domain kind: hosts %v, err %v; want none and no error", hosts, err)
+	}
+}
+
+// oneCluster is a manager with one cluster, whose client the test chooses. Reconcile calls nothing else on it.
+type oneCluster struct {
+	mcmanager.Manager
+	cl client.Client
+}
+
+func (m oneCluster) GetCluster(context.Context, multicluster.ClusterName) (cluster.Cluster, error) {
+	return clusterWithClient{cl: m.cl}, nil
+}
+
+type clusterWithClient struct {
+	cluster.Cluster
+	cl client.Client
+}
+
+func (c clusterWithClient) GetClient() client.Client { return c.cl }
+
+// TestReconcileWritesStatusWhenDomainsCannotBeListed refuses the Domain list, as Milo would while the controller's
+// role lacks the domains rule. Disabling the issuer must still reach its status, DomainVerified must stay as it
+// was, and the error must come back so the request is retried.
+func TestReconcileWritesStatusWhenDomainsCannotBeListed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	issuer := inlineIssuer(`{"keys":[` + edKey + `]}`)
+	Evaluate(issuer, metav1.Now())
+	SetDomainVerified(issuer, map[string]bool{"idp.example.com": true})
+	issuer.Spec.Disabled = true
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(issuer).WithStatusSubresource(issuer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if u, ok := list.(*unstructured.UnstructuredList); ok && u.GroupVersionKind().Kind == "DomainList" {
+					return apierrors.NewForbidden(schema.GroupResource{Group: "networking.datumapis.com", Resource: "domains"},
+						"", errors.New("no rule allows it"))
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+
+	c := &Controller{mgr: oneCluster{cl: cl}}
+	_, err := c.Reconcile(context.Background(), mcreconcile.Request{Request: reconcile.Request{NamespacedName: client.ObjectKey{Name: issuer.Name}}})
+	if err == nil || !strings.Contains(err.Error(), "Domains") {
+		t.Fatalf("Reconcile returned %v; want the Domain list's error, so the request is retried", err)
+	}
+	got := &iamv1alpha1.WorkloadIdentityIssuer{}
+	if err := cl.Get(context.Background(), client.ObjectKey{Name: issuer.Name}, got); err != nil {
+		t.Fatal(err)
+	}
+	if r := meta.FindStatusCondition(got.Status.Conditions, "Ready"); r == nil || r.Status != metav1.ConditionFalse || r.Reason != "Disabled" {
+		t.Fatalf("Ready = %+v; want False, Disabled, though Domains could not be listed", r)
+	}
+	if d := meta.FindStatusCondition(got.Status.Conditions, "DomainVerified"); d == nil || d.Status != metav1.ConditionTrue {
+		t.Fatalf("DomainVerified = %+v; want it left True, as it was", d)
 	}
 }

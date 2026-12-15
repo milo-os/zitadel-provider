@@ -56,14 +56,15 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 	if err := cl.Get(ctx, req.NamespacedName, issuer); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	verifiedHosts, err := verifiedDomainHosts(ctx, cl)
-	if err != nil {
-		// A transient failure must not flip DomainVerified: leave status as it is and try again.
-		return ctrl.Result{}, fmt.Errorf("failed to list Domains: %w", err)
-	}
 	before := issuer.Status.DeepCopy()
 	Evaluate(issuer, metav1.Now())
-	SetDomainVerified(issuer, verifiedHosts)
+	// A failure to list Domains leaves DomainVerified as it was, never flipping it, while the rest of status is still
+	// written: disabling an issuer or changing its keys must not wait on Domains. The error is returned once status
+	// is written, so the request is retried.
+	verifiedHosts, listErr := verifiedDomainHosts(ctx, cl)
+	if listErr == nil {
+		SetDomainVerified(issuer, verifiedHosts)
+	}
 	if !equality.Semantic.DeepEqual(before, &issuer.Status) {
 		if err := cl.Status().Update(ctx, issuer); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to update the issuer's status: %w", err)
@@ -71,6 +72,9 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 		log.Info("issuer status updated", "cluster", req.ClusterName, "issuer", issuer.Name,
 			"ready", meta.IsStatusConditionTrue(issuer.Status.Conditions, iamv1alpha1.WorkloadIdentityIssuerReadyCondition),
 			"keySetGeneration", issuer.Status.KeySetGeneration)
+	}
+	if listErr != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to list Domains: %w", listErr)
 	}
 	return ctrl.Result{RequeueAfter: recheckInterval}, nil
 }
