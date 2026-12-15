@@ -123,6 +123,55 @@ func TestEvaluateBoundsReadysMessage(t *testing.T) {
 	}
 }
 
+func TestEvaluateClearsTheKeySetWithoutAVerifiedOne(t *testing.T) {
+	now := metav1.NewTime(time.Unix(1_800_000_000, 0))
+	later := metav1.NewTime(now.Add(time.Minute))
+	good := `{"keys":[` + edKey + `]}`
+	cases := []struct {
+		name string
+		edit func(*iamv1alpha1.WorkloadIdentityIssuer)
+	}{
+		{"a document that stops parsing", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC.JWKS.Inline = "not json" }},
+		{"a key source that isn't read yet", func(i *iamv1alpha1.WorkloadIdentityIssuer) {
+			i.Spec.OIDC.JWKS = iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceDiscovery}
+		}},
+		{"no OIDC settings", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := inlineIssuer(good)
+			Evaluate(issuer, now)
+			tc.edit(issuer)
+			Evaluate(issuer, later)
+			if s := issuer.Status; s.KeySet != "" || s.KeySetGeneration != 2 || !s.LastFetchTime.Equal(&later) {
+				t.Fatalf("status kept keys that are no longer verified: %+v", s)
+			}
+			if c := condition(t, issuer, "Ready"); c.Status != metav1.ConditionFalse {
+				t.Fatalf("Ready = %+v; want False", c)
+			}
+		})
+	}
+
+	issuer := inlineIssuer(good)
+	Evaluate(issuer, now)
+	issuer.Spec.OIDC.JWKS.Inline = "not json"
+	Evaluate(issuer, later)
+	issuer.Spec.OIDC.JWKS.Inline = good
+	Evaluate(issuer, later)
+	if s := issuer.Status; s.KeySet != good || s.KeySetGeneration != 3 {
+		t.Fatalf("a key set fixed again was not published again: %+v", s)
+	}
+	if c := condition(t, issuer, "Ready"); c.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready = %+v; want True", c)
+	}
+	// A disabled issuer keeps its verified keys, with Ready false.
+	issuer.Spec.Disabled = true
+	Evaluate(issuer, later)
+	if s := issuer.Status; s.KeySet != good || s.KeySetGeneration != 3 {
+		t.Fatalf("disabling the issuer changed its key set: %+v", s)
+	}
+}
+
 func TestEvaluateNamesAKeyWithPrivateKeyMaterial(t *testing.T) {
 	// The private member is a placeholder, not key material.
 	issuer := inlineIssuer(`{"keys":[` + edKey + `,{"kty":"OKP","crv":"Ed25519","kid":"k3","x":"AA","d":"c2VjcmV0"}]}`)

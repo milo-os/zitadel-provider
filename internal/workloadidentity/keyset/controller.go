@@ -74,6 +74,17 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 		setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerDisabledCondition, false, iamv1alpha1.WorkloadIdentityIssuerEnabledReason, "the issuer is enabled")
 	}
 
+	// publish sets the key set in status, moving its generation and fetch time only when it changes. Without a
+	// verified key set it is cleared, so status never holds keys the spec no longer verifies. A disabled issuer
+	// keeps its keys, with Ready false.
+	publish := func(keySet string) {
+		if keySet != status.KeySet {
+			status.KeySet = keySet
+			status.KeySetGeneration++
+			status.LastFetchTime = &now
+		}
+	}
+
 	ready, reason, message := false, "", ""
 	switch {
 	case issuer.Spec.OIDC != nil:
@@ -86,19 +97,17 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 		status.MaxTokenLifetime = &metav1.Duration{Duration: lifetime}
 
 		if oidc.JWKS.Source != iamv1alpha1.JWKSSourceInline {
+			publish("")
 			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerKeySourceNotSupportedReason, "fetching key sets is not supported yet; use an inline key set"
 			break
 		}
 		published, dropped, err := UsableKeys(oidc.JWKS.Inline)
 		if err != nil {
+			publish("")
 			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, err.Error()
 			break
 		}
-		if published != status.KeySet {
-			status.KeySet = published
-			status.KeySetGeneration++
-			status.LastFetchTime = &now
-		}
+		publish(published)
 		switch {
 		case published == `{"keys":[]}`:
 			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, droppedMessage("no usable key: ", dropped)
@@ -108,6 +117,7 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 			ready, reason, message = true, iamv1alpha1.WorkloadIdentityIssuerKeySetVerifiedReason, "the key set is verified"
 		}
 	default:
+		publish("")
 		ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, "spec.oidc is not set"
 	}
 	if issuer.Spec.Disabled {
