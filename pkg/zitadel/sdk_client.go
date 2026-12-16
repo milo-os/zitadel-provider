@@ -195,7 +195,20 @@ func (c *SDKClient) mapZitadelSession(s *sessionv2.Session) Session {
 		UserAgent:       extractUserAgentString(zeUA),
 		Metadata:        metadata,
 		PasskeyVerified: s.GetFactors().GetWebAuthN().GetUserVerified(),
+		Unauthenticated: !anyCheckVerified(s.GetFactors()),
 	}
+}
+
+// anyCheckVerified reports whether the session passed at least one sign-in
+// check. The user factor only names the account, so it does not count.
+func anyCheckVerified(f *sessionv2.Factors) bool {
+	return f.GetPassword().GetVerifiedAt() != nil ||
+		f.GetWebAuthN().GetVerifiedAt() != nil ||
+		f.GetIntent().GetVerifiedAt() != nil ||
+		f.GetTotp().GetVerifiedAt() != nil ||
+		f.GetOtpSms().GetVerifiedAt() != nil ||
+		f.GetOtpEmail().GetVerifiedAt() != nil ||
+		f.GetRecoveryCode().GetVerifiedAt() != nil
 }
 
 // ListSessions retrieves the sessions of a given user using the v2

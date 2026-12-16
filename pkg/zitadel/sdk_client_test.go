@@ -626,3 +626,32 @@ func TestMapZitadelSessionExpiration(t *testing.T) {
 		t.Errorf("ExpiresAt = %v, want nil", got.ExpiresAt)
 	}
 }
+
+func TestMapZitadelSessionUnauthenticated(t *testing.T) {
+	c := &SDKClient{}
+	at := timestamppb.New(time.Date(2026, 12, 16, 22, 22, 9, 0, time.UTC))
+	tests := []struct {
+		name    string
+		factors *sessionv2.Factors
+		want    bool
+	}{
+		{"nil factors", nil, true},
+		{"user factor only", &sessionv2.Factors{User: &sessionv2.UserFactor{Id: "u1", VerifiedAt: at}}, true},
+		{"password checked", &sessionv2.Factors{Password: &sessionv2.PasswordFactor{VerifiedAt: at}}, false},
+		{"passkey checked", &sessionv2.Factors{WebAuthN: &sessionv2.WebAuthNFactor{VerifiedAt: at}}, false},
+		{"identity provider checked", &sessionv2.Factors{Intent: &sessionv2.IntentFactor{VerifiedAt: at}}, false},
+		{"TOTP checked", &sessionv2.Factors{Totp: &sessionv2.TOTPFactor{VerifiedAt: at}}, false},
+		{"SMS code checked", &sessionv2.Factors{OtpSms: &sessionv2.OTPFactor{VerifiedAt: at}}, false},
+		{"email code checked", &sessionv2.Factors{OtpEmail: &sessionv2.OTPFactor{VerifiedAt: at}}, false},
+		{"recovery code checked", &sessionv2.Factors{RecoveryCode: &sessionv2.RecoveryCodeFactor{VerifiedAt: at}}, false},
+		{"passkey challenge armed but not answered", &sessionv2.Factors{WebAuthN: &sessionv2.WebAuthNFactor{}}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := c.mapZitadelSession(&sessionv2.Session{Factors: tt.factors})
+			if s.Unauthenticated != tt.want {
+				t.Errorf("Unauthenticated = %v, want %v", s.Unauthenticated, tt.want)
+			}
+		})
+	}
+}
