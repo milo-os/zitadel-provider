@@ -202,6 +202,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 				FingerprintID: s.FingerprintID,
 				CreatedAt:     metav1.NewTime(s.CreatedAt),
 				LastUpdatedAt: timeToMeta(s.LastUpdated),
+				ExpiresAt:     timeToMeta(s.ExpiresAt),
 				UserAgent:     s.UserAgent,
 			},
 		})
@@ -241,6 +242,7 @@ func (r *REST) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runt
 			FingerprintID: s.FingerprintID,
 			CreatedAt:     metav1.NewTime(s.CreatedAt),
 			LastUpdatedAt: timeToMeta(s.LastUpdated),
+			ExpiresAt:     timeToMeta(s.ExpiresAt),
 			UserAgent:     s.UserAgent,
 		},
 	}, nil
