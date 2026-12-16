@@ -135,6 +135,34 @@ func TestListRecentSelectorHonorsRecentWindow(t *testing.T) {
 	}
 }
 
+func TestListAsksZitadelForRecentSessionsOnlyWhenRecentIsSet(t *testing.T) {
+	day := 24 * time.Hour
+	tests := []struct {
+		name      string
+		selector  string
+		window    time.Duration
+		wantSince time.Time
+	}{
+		{name: "no selector", selector: ""},
+		{name: "active only", selector: "status.active=true"},
+		{name: "userUID only", selector: "status.userUID=u-2"},
+		{name: "recent only", selector: "status.recent=true", wantSince: testNow.Add(-14 * day)},
+		{name: "recent and active", selector: "status.recent=true,status.active=true", wantSince: testNow.Add(-14 * day)},
+		{name: "recent and userUID", selector: "status.userUID=u-2,status.recent=true", wantSince: testNow.Add(-14 * day)},
+		{name: "recent with a custom window", selector: "status.recent=true", window: 48 * time.Hour, wantSince: testNow.Add(-48 * time.Hour)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			z := &fakeZitadel{sessions: recentFixtureSessions()}
+			r := &REST{Z: z, MiloSAR: allowSAR{}, Now: func() time.Time { return testNow }, RecentWindow: tt.window}
+			listIDs(t, r, tt.selector)
+			if !z.listedOpts.CreatedSince.Equal(tt.wantSince) {
+				t.Errorf("CreatedSince = %v, want %v", z.listedOpts.CreatedSince, tt.wantSince)
+			}
+		})
+	}
+}
+
 func TestListRejectsUnsupportedRecentSelector(t *testing.T) {
 	for _, selector := range []string{"status.recent=false", "status.recent!=true"} {
 		t.Run(selector, func(t *testing.T) {

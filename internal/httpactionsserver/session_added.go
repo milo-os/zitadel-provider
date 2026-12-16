@@ -115,7 +115,7 @@ func (s *Server) sessionAddedHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Info("Checking sessions for user", "userId", userID)
-	sessions, err := zClient.ListSessions(r.Context(), userID)
+	sessions, err := zClient.ListSessions(r.Context(), userID, zitadel.ListSessionsOptions{})
 	if err != nil {
 		log.Error(err, "Failed to list sessions from Zitadel", "userId", userID)
 		http.Error(w, fmt.Sprintf("failed to list sessions: %v", err), http.StatusInternalServerError)

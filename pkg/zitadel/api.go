@@ -46,6 +46,13 @@ type Session struct {
 	PasskeyVerified bool
 }
 
+// ListSessionsOptions narrows a ListSessions call.
+type ListSessionsOptions struct {
+	// CreatedSince, when set, asks Zitadel only for sessions created at or
+	// after this time. The zero value lists every session of the user.
+	CreatedSince time.Time
+}
+
 // IDPLink represents an identity provider link for a user.
 type IDPLink struct {
 	IDPID       string
@@ -116,7 +123,7 @@ type MachineKey struct {
 // API is the minimal surface needed by our storage and controllers.
 type API interface {
 	// session management
-	ListSessions(ctx context.Context, userID string) ([]Session, error)
+	ListSessions(ctx context.Context, userID string, opts ListSessionsOptions) ([]Session, error)
 	GetSession(ctx context.Context, sessionID string) (*Session, error)
 	DeleteSession(ctx context.Context, userID, sessionID string) error
 	ListIDPLinks(ctx context.Context, userID string) ([]IDPLink, error)
