@@ -15,6 +15,7 @@ import (
 	"github.com/zitadel/zitadel-go/v3/pkg/client/middleware"
 	filterv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/filter/v2"
 	idpv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/idp/v2"
+	objectv1 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object"
 	objectv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object/v2"
 	orgv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/org/v2"
 	sessionv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/session/v2"
@@ -197,19 +198,30 @@ func (c *SDKClient) mapZitadelSession(s *sessionv2.Session) Session {
 	}
 }
 
-// ListSessions retrieves every session for a given user using the v2
+// ListSessions retrieves the sessions of a given user using the v2
 // SessionService. It pages with an explicit limit, newest first, until
-// Zitadel returns a short page.
-func (c *SDKClient) ListSessions(ctx context.Context, userID string) ([]Session, error) {
-	klog.V(2).Infof("ListSessions: listing sessions for userID=%q", userID)
+// Zitadel returns a short page. With opts.CreatedSince set, Zitadel returns
+// only the sessions created at or after that time.
+func (c *SDKClient) ListSessions(ctx context.Context, userID string, opts ListSessionsOptions) ([]Session, error) {
+	klog.V(2).Infof("ListSessions: listing sessions for userID=%q createdSince=%v", userID, opts.CreatedSince)
+
+	queries := []*sessionv2.SearchQuery{
+		{Query: &sessionv2.SearchQuery_UserIdQuery{UserIdQuery: &sessionv2.UserIDQuery{Id: userID}}},
+	}
+	if !opts.CreatedSince.IsZero() {
+		queries = append(queries, &sessionv2.SearchQuery{
+			Query: &sessionv2.SearchQuery_CreationDateQuery{CreationDateQuery: &sessionv2.CreationDateQuery{
+				CreationDate: pb.New(opts.CreatedSince),
+				Method:       objectv1.TimestampQueryMethod_TIMESTAMP_QUERY_METHOD_GREATER_OR_EQUALS,
+			}},
+		})
+	}
 
 	var out []Session
 	for offset := uint64(0); ; offset += listSessionsPageSize {
 		resp, err := c.sess.ListSessions(ctx, &sessionv2.ListSessionsRequest{
-			Query: &objectv2.ListQuery{Offset: offset, Limit: listSessionsPageSize},
-			Queries: []*sessionv2.SearchQuery{
-				{Query: &sessionv2.SearchQuery_UserIdQuery{UserIdQuery: &sessionv2.UserIDQuery{Id: userID}}},
-			},
+			Query:         &objectv2.ListQuery{Offset: offset, Limit: listSessionsPageSize},
+			Queries:       queries,
 			SortingColumn: sessionv2.SessionFieldName_SESSION_FIELD_NAME_CREATION_DATE,
 		})
 		if err != nil {

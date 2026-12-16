@@ -91,16 +91,20 @@ func TestActiveOnlyRequested(t *testing.T) {
 	}
 }
 
-// fakeZitadel records the user ID ListSessions was called with. Any other
-// zitadel.API method panics via the embedded nil interface.
+// fakeZitadel records the user ID and options ListSessions was called with.
+// It returns every session regardless of the options, so list tests also
+// cover the in-provider filters. Any other zitadel.API method panics via the
+// embedded nil interface.
 type fakeZitadel struct {
 	zitadel.API
 	sessions   []zitadel.Session
 	listedUser string
+	listedOpts zitadel.ListSessionsOptions
 }
 
-func (f *fakeZitadel) ListSessions(_ context.Context, userID string) ([]zitadel.Session, error) {
+func (f *fakeZitadel) ListSessions(_ context.Context, userID string, opts zitadel.ListSessionsOptions) ([]zitadel.Session, error) {
 	f.listedUser = userID
+	f.listedOpts = opts
 	return f.sessions, nil
 }
 

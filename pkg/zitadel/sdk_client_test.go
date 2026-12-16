@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	objectv1 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object"
 	sessionv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/session/v2"
 	userv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/user/v2"
 	"google.golang.org/grpc"
@@ -511,7 +512,7 @@ func TestListSessionsPaginates(t *testing.T) {
 	}}
 	c := &SDKClient{sess: fake}
 
-	got, err := c.ListSessions(context.Background(), "u-1")
+	got, err := c.ListSessions(context.Background(), "u-1", ListSessionsOptions{})
 	if err != nil {
 		t.Fatalf("ListSessions() error: %v", err)
 	}
@@ -528,6 +529,9 @@ func TestListSessionsPaginates(t *testing.T) {
 		}
 		if req.GetSortingColumn() != sessionv2.SessionFieldName_SESSION_FIELD_NAME_CREATION_DATE {
 			t.Errorf("request %d sorting column = %v, want creation date", i, req.GetSortingColumn())
+		}
+		if len(req.GetQueries()) != 1 {
+			t.Errorf("request %d has %d queries, want only the user query", i, len(req.GetQueries()))
 		}
 		if uid := req.GetQueries()[0].GetUserIdQuery().GetId(); uid != "u-1" {
 			t.Errorf("request %d user query = %q, want u-1", i, uid)
@@ -551,7 +555,7 @@ func TestListSessionsExactPageMakesOneMoreCall(t *testing.T) {
 		}
 		return &sessionv2.ListSessionsResponse{Sessions: page}, nil
 	}}
-	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1")
+	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1", ListSessionsOptions{})
 	if err != nil {
 		t.Fatalf("ListSessions() error: %v", err)
 	}
@@ -560,11 +564,54 @@ func TestListSessionsExactPageMakesOneMoreCall(t *testing.T) {
 	}
 }
 
+func TestListSessionsCreatedSinceAddsCreationDateQuery(t *testing.T) {
+	since := time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC)
+	var requests []*sessionv2.ListSessionsRequest
+	fake := &fakeSessionService{listSessions: func(_ context.Context, in *sessionv2.ListSessionsRequest, _ ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
+		requests = append(requests, in)
+		if in.GetQuery().GetOffset() > 0 {
+			return &sessionv2.ListSessionsResponse{Sessions: []*sessionv2.Session{{Id: "last"}}}, nil
+		}
+		page := make([]*sessionv2.Session, listSessionsPageSize)
+		for i := range page {
+			page[i] = &sessionv2.Session{Id: fmt.Sprintf("s-%d", i)}
+		}
+		return &sessionv2.ListSessionsResponse{Sessions: page}, nil
+	}}
+
+	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1", ListSessionsOptions{CreatedSince: since})
+	if err != nil {
+		t.Fatalf("ListSessions() error: %v", err)
+	}
+	if len(got) != listSessionsPageSize+1 || len(requests) != 2 {
+		t.Fatalf("got %d sessions in %d requests, want %d in 2", len(got), len(requests), listSessionsPageSize+1)
+	}
+	for i, req := range requests {
+		qs := req.GetQueries()
+		if len(qs) != 2 {
+			t.Fatalf("request %d has %d queries, want user and creation date", i, len(qs))
+		}
+		if uid := qs[0].GetUserIdQuery().GetId(); uid != "u-1" {
+			t.Errorf("request %d user query = %q, want u-1", i, uid)
+		}
+		cq := qs[1].GetCreationDateQuery()
+		if cq == nil {
+			t.Fatalf("request %d second query = %v, want a creation date query", i, qs[1])
+		}
+		if !cq.GetCreationDate().AsTime().Equal(since) {
+			t.Errorf("request %d creation date = %v, want %v", i, cq.GetCreationDate().AsTime(), since)
+		}
+		if cq.GetMethod() != objectv1.TimestampQueryMethod_TIMESTAMP_QUERY_METHOD_GREATER_OR_EQUALS {
+			t.Errorf("request %d method = %v, want GREATER_OR_EQUALS", i, cq.GetMethod())
+		}
+	}
+}
+
 func TestListSessionsPropagatesError(t *testing.T) {
 	fake := &fakeSessionService{listSessions: func(context.Context, *sessionv2.ListSessionsRequest, ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
 		return nil, status.Error(codes.Unavailable, "down")
 	}}
-	if _, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1"); status.Code(err) != codes.Unavailable {
+	if _, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1", ListSessionsOptions{}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("err = %v, want Unavailable", err)
 	}
 }

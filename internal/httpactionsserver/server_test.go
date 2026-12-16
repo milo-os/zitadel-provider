@@ -44,7 +44,7 @@ func (m *mockZitadelAPI) ListUserMetadata(ctx context.Context, userID string) ([
 	return nil, nil
 }
 
-func (m *mockZitadelAPI) ListSessions(ctx context.Context, userID string) ([]zitadel.Session, error) {
+func (m *mockZitadelAPI) ListSessions(ctx context.Context, userID string, _ zitadel.ListSessionsOptions) ([]zitadel.Session, error) {
 	if m.listSessionsFunc != nil {
 		return m.listSessionsFunc(ctx, userID)
 	}

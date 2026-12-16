@@ -170,13 +170,21 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	}
 	klog.V(2).InfoS("Listing sessions", "uid", uid, "activeOnly", activeOnly, "recentOnly", recentOnly)
 
-	zs, err := r.Z.ListSessions(ctx, uid)
+	// With status.recent, Zitadel returns only the sessions created inside
+	// the recent window, so users with many old sessions don't pay for them.
+	// filterRecentSessions below still applies the same rule to whatever
+	// comes back.
+	now := r.now()
+	var listOpts zitadel.ListSessionsOptions
+	if recentOnly {
+		listOpts.CreatedSince = now.Add(-r.recentWindow())
+	}
+	zs, err := r.Z.ListSessions(ctx, uid, listOpts)
 	if err != nil {
 		klog.ErrorS(err, "Failed to list sessions", "uid", uid)
 		return nil, translateErr(err, "")
 	}
 
-	now := r.now()
 	if activeOnly {
 		zs = filterActiveSessions(zs, now, r.idleWindow())
 	}
