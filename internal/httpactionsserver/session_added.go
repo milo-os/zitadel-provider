@@ -161,11 +161,15 @@ func findSessionByID(sessions []zitadel.Session, id string) *zitadel.Session {
 	return nil
 }
 
-// getPreviousSessions filters the list of sessions to return all sessions other than the current one.
+// getPreviousSessions returns the sessions to compare the current login with:
+// every other session that passed a sign-in check. A session that passed no
+// check is not a past login. The login page creates one before the user picks
+// a method, and anyone who types the user's login name creates one with their
+// own IP and browser, so counting them would make a new device look familiar.
 func getPreviousSessions(sessions []zitadel.Session, currentSessionID string) []zitadel.Session {
 	previous := make([]zitadel.Session, 0, len(sessions))
 	for i := range sessions {
-		if sessions[i].ID == currentSessionID {
+		if sessions[i].ID == currentSessionID || sessions[i].Unauthenticated {
 			continue
 		}
 		previous = append(previous, sessions[i])
