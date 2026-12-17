@@ -40,12 +40,17 @@ import (
 // sessions created within RecentWindow (see isSessionRecent). Both selectors
 // together apply both rules. IdleWindow defaults to DefaultSessionIdleWindow,
 // RecentWindow to DefaultSessionRecentWindow and Now to time.Now when unset.
+//
+// Refresh, when set, extends each session with what its refresh tokens allow
+// (see withRefresh) before any filter runs, so a session a refresh token
+// still holds counts as active.
 type REST struct {
 	Z            zitadel.API
 	MiloSAR      utils.SubjectAccessReviewer
 	IdleWindow   time.Duration
 	RecentWindow time.Duration
 	Now          func() time.Time
+	Refresh      RefreshLookup
 }
 
 func (r *REST) now() time.Time {
@@ -188,6 +193,7 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 	// A session that passed no sign-in check is not a signed-in device; the
 	// login page creates one before the user finishes signing in.
 	zs = withoutUnauthenticatedSessions(zs)
+	zs = r.withRefreshAll(zs, now)
 	if activeOnly {
 		zs = filterActiveSessions(zs, now, r.idleWindow())
 	}
@@ -239,6 +245,8 @@ func (r *REST) Get(ctx context.Context, name string, _ *metav1.GetOptions) (runt
 		klog.V(1).InfoS("Session not owned by user", "name", name, "owner", s.UserID, "requestor", uid)
 		return nil, apierrors.NewNotFound(sessionsGR, name)
 	}
+	refreshed := r.withRefresh(*s, r.now())
+	s = &refreshed
 	klog.V(3).InfoS("Got session", "name", name, "owner", s.UserID)
 	return &milov1alpha1.Session{
 		TypeMeta: metav1.TypeMeta{Kind: "Session", APIVersion: milov1alpha1.SchemeGroupVersion.String()},

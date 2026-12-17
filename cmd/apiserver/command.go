@@ -76,6 +76,10 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 		// Sessions
 		sessionIdleWindow   time.Duration
 		sessionRecentWindow time.Duration
+		// Refresh token index
+		refreshIndexEnabled      bool
+		refreshIndexLookback     time.Duration
+		refreshIndexPollInterval time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -222,8 +226,21 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 				return fmt.Errorf("init passkeyregistrationlinks storage: %w", err)
 			}
 
+			// ctx stops the server and the refresh token index on SIGTERM.
+			// cmd.Context() is never cancelled, so SIGTERM would otherwise
+			// kill the server at once.
+			ctx := genericserver.SetupSignalContext()
+
+			sessionsREST := &registrysessions.REST{Z: zc, MiloSAR: miloSAR, IdleWindow: sessionIdleWindow, RecentWindow: sessionRecentWindow}
+			if refreshIndexEnabled {
+				index := registrysessions.NewRefreshIndex(zc, refreshIndexLookback, refreshIndexPollInterval)
+				sessionsREST.Refresh = index
+				go index.Run(ctx)
+				log.Info("Refresh token index enabled", "lookback", refreshIndexLookback.String(), "pollInterval", refreshIndexPollInterval.String())
+			}
+
 			storage := map[string]rest.Storage{
-				"sessions":       &registrysessions.REST{Z: zc, MiloSAR: miloSAR, IdleWindow: sessionIdleWindow, RecentWindow: sessionRecentWindow},
+				"sessions":       sessionsREST,
 				"useridentities": &registryuseridentities.REST{Z: zc, MiloSAR: miloSAR},
 				"passkeys":       &registrypasskeys.REST{Z: zc, MiloSAR: miloSAR},
 				"serviceaccountkeys": &registryserviceaccountkeys.REST{
@@ -241,9 +258,7 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 			}
 
 			log.Info("API server is starting")
-			// cmd.Context() is never cancelled, so SIGTERM would kill the server
-			// at once; this context lets it stop gracefully instead.
-			return srv.PrepareRun().RunWithContext(genericserver.SetupSignalContext())
+			return srv.PrepareRun().RunWithContext(ctx)
 		},
 	}
 
@@ -261,6 +276,12 @@ func NewAPIServerCommand(global *config.GlobalConfig) *cobra.Command {
 		"How long a session without an expiration date counts as active after its last change. Applies to session lists filtered with status.active=true.")
 	cmd.Flags().DurationVar(&sessionRecentWindow, "session-recent-window", registrysessions.DefaultSessionRecentWindow,
 		"How far back a session's creation date may lie to be returned by lists filtered with status.recent=true.")
+	cmd.Flags().BoolVar(&refreshIndexEnabled, "session-refresh-index", true,
+		"Extend each session's expiresAt and lastUpdatedAt with what its refresh tokens allow, read from Zitadel's oidc_session events. Needs events.read on the Zitadel key.")
+	cmd.Flags().DurationVar(&refreshIndexLookback, "session-refresh-index-lookback", registrysessions.DefaultRefreshIndexLookback,
+		"How far back the refresh token index reads events on start. Set it to at least the longest refresh token lifetime.")
+	cmd.Flags().DurationVar(&refreshIndexPollInterval, "session-refresh-index-poll-interval", registrysessions.DefaultRefreshIndexPollInterval,
+		"How often the refresh token index reads new events.")
 	cmd.Flags().StringVar(&zitadelIssuer, "zitadel-issuer", "", "Zitadel issuer URL")
 	cmd.Flags().StringVar(&zitadelAPI, "zitadel-api", "", "Zitadel API base URL")
 	cmd.Flags().StringVar(&zitadelKeyPath, "zitadel-key", "", "Path to Zitadel machine account key")
