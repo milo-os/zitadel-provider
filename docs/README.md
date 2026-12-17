@@ -25,6 +25,7 @@ assuming it is one process.
 |---|---|
 | [passkey-authentication.md](components/passkey-authentication.md) | Passkey enrollment, login, the read-only `Passkey` kind, and the suspicious-login exemption |
 | [suspicious-login-detection.md](components/suspicious-login-detection.md) | New-device/IP/fingerprint detection on `oidc_session.added` and its notification email |
+| [session-refresh-index.md](components/session-refresh-index.md) | How `Session` reports `expiresAt`, `lastUpdatedAt` and `status.active` from refresh tokens |
 
 ### Runbooks
 
