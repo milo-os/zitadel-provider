@@ -710,6 +710,53 @@ func TestSessionAddedHandler(t *testing.T) {
 			},
 			wantSuspicious: false,
 		},
+		{
+			name: "Unverified session from the same new device does not hide the new IP (suspicious)",
+			reqPayload: sessionAddedRequest{
+				AggregateID: "sess-curr",
+				EventType:   "oidc_session.added",
+				UserID:      "user-1",
+				EventPayload: struct {
+					UserID    string     `json:"userID"`
+					SessionID string     `json:"sessionID"`
+					UserAgent *userAgent `json:"userAgent"`
+				}{
+					UserID:    "user-1",
+					UserAgent: &userAgent{IP: "2.2.2.2", Description: macChrome153, FingerprintID: "fp-new"},
+				},
+			},
+			mockSessions: []zitadel.Session{
+				{ID: "sess-curr", UserID: "user-1", IP: "2.2.2.2", UserAgent: macChrome153, FingerprintID: "fp-new", CreatedAt: time.Now()},
+				// Created seconds earlier on the same device when the user typed
+				// their login name, then left behind when they picked Google.
+				{ID: "sess-identifier", UserID: "user-1", IP: "2.2.2.2", UserAgent: macChrome153, FingerprintID: "fp-new", CreatedAt: time.Now().Add(-10 * time.Second), Unauthenticated: true},
+				{ID: "sess-prev", UserID: "user-1", IP: "1.1.1.1", UserAgent: macChrome153, FingerprintID: "fp-old", CreatedAt: time.Now().Add(-24 * time.Hour)},
+			},
+			wantSuspicious: true,
+			wantDevice:     "Mac",
+			wantBrowser:    "Chrome",
+		},
+		{
+			name: "Only unverified earlier sessions counts as a first sign-in (not suspicious)",
+			reqPayload: sessionAddedRequest{
+				AggregateID: "sess-curr",
+				EventType:   "oidc_session.added",
+				UserID:      "user-1",
+				EventPayload: struct {
+					UserID    string     `json:"userID"`
+					SessionID string     `json:"sessionID"`
+					UserAgent *userAgent `json:"userAgent"`
+				}{
+					UserID:    "user-1",
+					UserAgent: &userAgent{IP: "2.2.2.2", Description: macChrome153},
+				},
+			},
+			mockSessions: []zitadel.Session{
+				{ID: "sess-curr", UserID: "user-1", IP: "2.2.2.2", UserAgent: macChrome153, CreatedAt: time.Now()},
+				{ID: "sess-typed-elsewhere", UserID: "user-1", IP: "9.9.9.9", UserAgent: macFirefox131, CreatedAt: time.Now().Add(-time.Hour), Unauthenticated: true},
+			},
+			wantSuspicious: false,
+		},
 	}
 
 	for _, tt := range tests {

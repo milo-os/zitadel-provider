@@ -185,6 +185,9 @@ func (r *REST) List(ctx context.Context, options *metainternal.ListOptions) (run
 		return nil, translateErr(err, "")
 	}
 
+	// A session that passed no sign-in check is not a signed-in device; the
+	// login page creates one before the user finishes signing in.
+	zs = withoutUnauthenticatedSessions(zs)
 	if activeOnly {
 		zs = filterActiveSessions(zs, now, r.idleWindow())
 	}

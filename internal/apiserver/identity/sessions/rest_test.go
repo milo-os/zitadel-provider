@@ -354,3 +354,17 @@ func TestDeleteAsksMiloAboutTheOwnersSession(t *testing.T) {
 		t.Fatalf("SAR parent name = %v, want the owner u-2", got)
 	}
 }
+
+func TestListLeavesOutSessionsThatPassedNoCheck(t *testing.T) {
+	z := &fakeZitadel{sessions: []zitadel.Session{
+		{ID: "signed-in", CreatedAt: testNow.Add(-time.Minute), ExpiresAt: ptr(testNow.Add(time.Hour))},
+		{ID: "armed", CreatedAt: testNow.Add(-2 * time.Minute), ExpiresAt: ptr(testNow.Add(time.Hour)), Unauthenticated: true},
+	}}
+	r := &REST{Z: z, Now: func() time.Time { return testNow }}
+	for _, selector := range []string{"", "status.active=true", "status.recent=true"} {
+		got := listIDs(t, r, selector)
+		if strings.Join(got, ",") != "signed-in" {
+			t.Fatalf("selector %q: ids = %v, want [signed-in]", selector, got)
+		}
+	}
+}

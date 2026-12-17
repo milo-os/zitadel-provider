@@ -44,6 +44,12 @@ type Session struct {
 	// ceremony rather than password+OTP. Used to exempt passkey logins from
 	// the suspicious-login notification (see internal/httpactionsserver).
 	PasskeyVerified bool
+	// Unauthenticated is true when no sign-in check on the session was ever
+	// verified: no password, passkey, identity provider, OTP, TOTP or
+	// recovery code. Zitadel creates such sessions before a sign-in finishes,
+	// for example when the login page arms a passkey or the user types their
+	// login name, so they are not signed-in devices.
+	Unauthenticated bool
 }
 
 // ListSessionsOptions narrows a ListSessions call.
