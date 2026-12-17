@@ -13,12 +13,26 @@ import (
 	"go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 )
 
-// fakeSessionLinks answers LoginSessionIDOfOIDCSession from a map and counts calls.
+// fakeSessionLinks answers the event reads from maps and counts calls: links
+// for LoginSessionIDOfOIDCSession, terminated for SessionTerminated.
 type fakeSessionLinks struct {
-	mu    sync.Mutex
-	links map[string]string
-	err   error
-	calls int
+	mu         sync.Mutex
+	links      map[string]string
+	err        error
+	calls      int
+	terminated map[string]bool
+	termErr    error
+	termCalls  int
+}
+
+func (f *fakeSessionLinks) SessionTerminated(_ context.Context, sessionID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.termCalls++
+	if f.termErr != nil {
+		return false, f.termErr
+	}
+	return f.terminated[sessionID], nil
 }
 
 func (f *fakeSessionLinks) LoginSessionIDOfOIDCSession(_ context.Context, oidcSessionID string) (string, error) {
@@ -73,7 +87,7 @@ func TestEndedSessionGuard(t *testing.T) {
 		{
 			name:      "deleted sign-in session",
 			jti:       testJTI,
-			links:     &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}},
+			links:     &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}, terminated: map[string]bool{testLoginSess: true}},
 			sessions:  &fakeSessions{gone: map[string]bool{testLoginSess: true}},
 			wantEnded: true,
 		},
@@ -100,6 +114,18 @@ func TestEndedSessionGuard(t *testing.T) {
 			jti:      testJTI,
 			links:    &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}},
 			sessions: &fakeSessions{err: status.Error(codes.Unavailable, "zitadel down")},
+		},
+		{
+			name:     "session missing without a terminate event, as after a lock or a rebuild",
+			jti:      testJTI,
+			links:    &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}},
+			sessions: &fakeSessions{gone: map[string]bool{testLoginSess: true}},
+		},
+		{
+			name:     "terminate event cannot be read",
+			jti:      testJTI,
+			links:    &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}, termErr: errors.New("zitadel down")},
+			sessions: &fakeSessions{gone: map[string]bool{testLoginSess: true}},
 		},
 		{
 			name:     "empty jti",
@@ -132,7 +158,7 @@ func TestEndedSessionGuardNilLetsEveryTokenThrough(t *testing.T) {
 }
 
 func TestEndedSessionGuardRemembersTheLinkAndTheEnd(t *testing.T) {
-	links := &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}}
+	links := &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}, terminated: map[string]bool{testLoginSess: true}}
 	sessions := &fakeSessions{gone: map[string]bool{testLoginSess: true}}
 	g := NewEndedSessionGuard(links, sessions)
 
@@ -141,8 +167,8 @@ func TestEndedSessionGuardRemembersTheLinkAndTheEnd(t *testing.T) {
 			t.Fatalf("call %d: Ended() = false, want true", i)
 		}
 	}
-	if links.calls != 1 || sessions.calls != 1 {
-		t.Errorf("lookups = %d links, %d sessions; want 1 each", links.calls, sessions.calls)
+	if links.calls != 1 || sessions.calls != 1 || links.termCalls != 1 {
+		t.Errorf("lookups = %d links, %d sessions, %d terminate reads; want 1 each", links.calls, sessions.calls, links.termCalls)
 	}
 }
 
@@ -159,6 +185,9 @@ func TestEndedSessionGuardRechecksALiveSessionAfterTheTTL(t *testing.T) {
 	sessions.mu.Lock()
 	sessions.gone[testLoginSess] = true
 	sessions.mu.Unlock()
+	links.mu.Lock()
+	links.terminated = map[string]bool{testLoginSess: true}
+	links.mu.Unlock()
 
 	if g.Ended(context.Background(), testJTI) {
 		t.Error("ended within the TTL; the live answer should still be cached")
@@ -180,9 +209,48 @@ func TestEndedSessionGuardRetriesAFailedLinkLookup(t *testing.T) {
 	links.mu.Lock()
 	links.err = nil
 	links.links = map[string]string{testOIDCSession: testLoginSess}
+	links.terminated = map[string]bool{testLoginSess: true}
 	links.mu.Unlock()
 
 	if !g.Ended(context.Background(), testJTI) {
 		t.Error("a failed lookup was remembered; want a retry")
+	}
+}
+
+func TestEndedSessionGuardPausesAfterARefusedLookup(t *testing.T) {
+	links := &fakeSessionLinks{err: status.Error(codes.PermissionDenied, "No matching permissions found")}
+	sessions := &fakeSessions{gone: map[string]bool{testLoginSess: true}}
+	g := NewEndedSessionGuard(links, sessions)
+	now := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	g.now = func() time.Time { return now }
+
+	for i := 0; i < 3; i++ {
+		if g.Ended(context.Background(), testJTI) {
+			t.Fatalf("call %d: ended while lookups are refused", i)
+		}
+	}
+	if links.calls != 1 {
+		t.Errorf("link lookups while refused = %d, want 1", links.calls)
+	}
+
+	links.mu.Lock()
+	links.err = nil
+	links.links = map[string]string{testOIDCSession: testLoginSess}
+	links.terminated = map[string]bool{testLoginSess: true}
+	links.mu.Unlock()
+	now = now.Add(refusedLookupPause + time.Second)
+	if !g.Ended(context.Background(), testJTI) {
+		t.Error("not ended once lookups resume")
+	}
+}
+
+func TestEndedSessionGuardDoesNotPauseAfterAnOutage(t *testing.T) {
+	links := &fakeSessionLinks{err: status.Error(codes.Unavailable, "zitadel down")}
+	g := NewEndedSessionGuard(links, &fakeSessions{})
+
+	g.Ended(context.Background(), testJTI)
+	g.Ended(context.Background(), testJTI)
+	if links.calls != 2 {
+		t.Errorf("link lookups = %d, want 2; only refusals pause lookups", links.calls)
 	}
 }

@@ -562,7 +562,10 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 				machines = nil
 			}
 			sessions := NewEndedSessionGuard(
-				&fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess, "V2_368400000000000009": "live-session"}},
+				&fakeSessionLinks{
+					links:      map[string]string{testOIDCSession: testLoginSess, "V2_368400000000000009": "live-session"},
+					terminated: map[string]bool{testLoginSess: true},
+				},
 				&fakeSessions{gone: map[string]bool{testLoginSess: true}},
 			)
 			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload, reader, machines, sessions)

@@ -296,6 +296,23 @@ func (c *SDKClient) LoginSessionIDOfOIDCSession(ctx context.Context, oidcSession
 	return payload.GetFields()["sessionID"].GetStringValue(), nil
 }
 
+// SessionTerminated reports whether a sign-in session was ended, read from its
+// session.terminated event. Unlike the sessions table, the event stays even if
+// the table drops the row or is rebuilt. Reading events needs the events.read
+// permission.
+func (c *SDKClient) SessionTerminated(ctx context.Context, sessionID string) (bool, error) {
+	r, err := c.admin.ListEvents(ctx, &adminpb.ListEventsRequest{
+		AggregateTypes: []string{"session"},
+		AggregateId:    sessionID,
+		EventTypes:     []string{"session.terminated"},
+		Limit:          1,
+	})
+	if err != nil {
+		return false, fmt.Errorf("list events of session %q: %w", sessionID, err)
+	}
+	return len(r.GetEvents()) > 0, nil
+}
+
 // DeleteSession removes a session by ID.
 // The second underscore parameter is intentionally unused to keep compatibility
 // with a potential wider interface; callers should pass an empty string.

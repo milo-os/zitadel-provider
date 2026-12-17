@@ -756,3 +756,41 @@ func TestLoginSessionIDOfOIDCSession(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionTerminated(t *testing.T) {
+	tests := []struct {
+		name    string
+		events  []*eventpb.Event
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		{name: "terminated", events: []*eventpb.Event{{}}, want: true},
+		{name: "never terminated", events: nil, want: false},
+		{name: "call fails", err: status.Error(codes.PermissionDenied, "No matching permissions found"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			admin := &fakeAdminService{listEvents: func(context.Context, *adminpb.ListEventsRequest, ...grpc.CallOption) (*adminpb.ListEventsResponse, error) {
+				if tt.err != nil {
+					return nil, tt.err
+				}
+				return &adminpb.ListEventsResponse{Events: tt.events}, nil
+			}}
+			c := &SDKClient{admin: admin}
+			got, err := c.SessionTerminated(context.Background(), "368399")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+			req := admin.last
+			if req.GetAggregateId() != "368399" ||
+				len(req.GetAggregateTypes()) != 1 || req.GetAggregateTypes()[0] != "session" ||
+				len(req.GetEventTypes()) != 1 || req.GetEventTypes()[0] != "session.terminated" {
+				t.Errorf("request = %v; want the session.terminated event of 368399", req)
+			}
+		})
+	}
+}

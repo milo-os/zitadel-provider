@@ -18,6 +18,10 @@ const (
 	// liveSessionTTL is how long a session found to exist is trusted before
 	// it is read again.
 	liveSessionTTL = 30 * time.Second
+	// refusedLookupPause is how long lookups stop after Zitadel refuses one,
+	// so a missing permission costs one failed call a minute, not one per
+	// TokenReview.
+	refusedLookupPause = time.Minute
 	// maxRemembered bounds each cache; a full cache is cleared and refills.
 	maxRemembered = 50000
 	// oidcSessionPrefix marks the OIDC session part of a Zitadel token ID,
@@ -25,10 +29,13 @@ const (
 	oidcSessionPrefix = "V2_"
 )
 
-// SessionLinkReader finds the sign-in session an OIDC session was created
-// from. An empty ID means the OIDC session has none, as for machine tokens.
-type SessionLinkReader interface {
+// SessionEventReader reads the events behind a token's session.
+// LoginSessionIDOfOIDCSession finds the sign-in session an OIDC session was
+// created from; an empty ID means it has none, as for machine tokens.
+// SessionTerminated reports whether a sign-in session was ended.
+type SessionEventReader interface {
 	LoginSessionIDOfOIDCSession(ctx context.Context, oidcSessionID string) (string, error)
+	SessionTerminated(ctx context.Context, sessionID string) (bool, error)
 }
 
 // SessionReader reads one sign-in session by ID.
@@ -38,22 +45,29 @@ type SessionReader interface {
 
 // EndedSessionGuard reports whether a token belongs to a sign-in session that
 // has been deleted. Zitadel keeps refreshing such tokens, so TokenReview
-// refuses them itself. Only a definite NotFound for the session ends it; a
-// failed, slow or refused lookup lets the token through.
+// refuses them itself.
+//
+// A session ends only when it is missing and its session.terminated event
+// exists. The sessions table alone is not enough: Zitadel also drops the
+// sessions of locked or deactivated users from it, and a rebuilt or lagging
+// table can miss live sessions. Events are never undone, so an ended session
+// is remembered for good. A failed, slow or refused lookup lets the token
+// through.
 type EndedSessionGuard struct {
-	links    SessionLinkReader
+	links    SessionEventReader
 	sessions SessionReader
 	timeout  time.Duration
 	now      func() time.Time
 
-	mu        sync.Mutex
-	linked    map[string]string    // OIDC session ID -> sign-in session ID
-	ended     map[string]struct{}  // sign-in session IDs found deleted
-	liveUntil map[string]time.Time // sign-in session ID -> when to read it again
+	mu           sync.Mutex
+	linked       map[string]string    // OIDC session ID -> sign-in session ID
+	ended        map[string]struct{}  // sign-in session IDs found terminated
+	liveUntil    map[string]time.Time // sign-in session ID -> when to read it again
+	refusedUntil time.Time            // no lookups before this, after a refused one
 }
 
 // NewEndedSessionGuard returns a guard reading from links and sessions.
-func NewEndedSessionGuard(links SessionLinkReader, sessions SessionReader) *EndedSessionGuard {
+func NewEndedSessionGuard(links SessionEventReader, sessions SessionReader) *EndedSessionGuard {
 	return &EndedSessionGuard{
 		links:     links,
 		sessions:  sessions,
@@ -76,6 +90,9 @@ func (g *EndedSessionGuard) Ended(ctx context.Context, jti string) bool {
 		return false
 	}
 	log := logf.FromContext(ctx).WithName("ended-session-guard")
+	if g.pausedAfterRefusal() {
+		return false
+	}
 
 	sessionID, ok := g.loginSessionID(ctx, oidcSessionID)
 	if !ok || sessionID == "" {
@@ -98,21 +115,64 @@ func (g *EndedSessionGuard) Ended(ctx context.Context, jti string) bool {
 	_, err := g.sessions.GetSession(lookupCtx, sessionID)
 	switch {
 	case status.Code(err) == codes.NotFound:
-		g.mu.Lock()
-		remember(g.ended, sessionID, struct{}{})
-		delete(g.liveUntil, sessionID)
-		g.mu.Unlock()
-		log.Info("Refusing a token of a deleted session", "oidcSession", oidcSessionID, "session", sessionID)
-		return true
+		return g.confirmTerminated(lookupCtx, oidcSessionID, sessionID)
 	case err != nil:
+		g.noteRefusal(err)
 		log.Error(err, "Could not read the session; letting the token through", "session", sessionID)
 		return false
 	default:
-		g.mu.Lock()
-		remember(g.liveUntil, sessionID, g.now().Add(liveSessionTTL))
-		g.mu.Unlock()
+		g.markLive(sessionID)
 		return false
 	}
+}
+
+// confirmTerminated checks a session missing from the sessions table against
+// its session.terminated event and reports whether it ended.
+func (g *EndedSessionGuard) confirmTerminated(ctx context.Context, oidcSessionID, sessionID string) bool {
+	log := logf.FromContext(ctx).WithName("ended-session-guard")
+	terminated, err := g.links.SessionTerminated(ctx, sessionID)
+	if err != nil {
+		g.noteRefusal(err)
+		log.Error(err, "Could not read the session's events; letting the token through", "session", sessionID)
+		return false
+	}
+	if !terminated {
+		// Missing but never ended, as for a locked user's session.
+		// Introspection already judges the user, so treat it as live.
+		g.markLive(sessionID)
+		return false
+	}
+	g.mu.Lock()
+	remember(g.ended, sessionID, struct{}{})
+	delete(g.liveUntil, sessionID)
+	g.mu.Unlock()
+	log.Info("Refusing a token of a deleted session", "oidcSession", oidcSessionID, "session", sessionID)
+	return true
+}
+
+// markLive trusts the session until liveSessionTTL has passed.
+func (g *EndedSessionGuard) markLive(sessionID string) {
+	g.mu.Lock()
+	remember(g.liveUntil, sessionID, g.now().Add(liveSessionTTL))
+	g.mu.Unlock()
+}
+
+// noteRefusal stops lookups for refusedLookupPause when Zitadel refused one
+// for a missing permission or a bad key.
+func (g *EndedSessionGuard) noteRefusal(err error) {
+	switch status.Code(err) {
+	case codes.PermissionDenied, codes.Unauthenticated:
+		g.mu.Lock()
+		g.refusedUntil = g.now().Add(refusedLookupPause)
+		g.mu.Unlock()
+	}
+}
+
+// pausedAfterRefusal reports whether lookups are paused after a refusal.
+func (g *EndedSessionGuard) pausedAfterRefusal() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.now().Before(g.refusedUntil)
 }
 
 // loginSessionID returns the sign-in session of an OIDC session, reading it
@@ -130,6 +190,7 @@ func (g *EndedSessionGuard) loginSessionID(ctx context.Context, oidcSessionID st
 	defer cancel()
 	sessionID, err := g.links.LoginSessionIDOfOIDCSession(lookupCtx, oidcSessionID)
 	if err != nil {
+		g.noteRefusal(err)
 		logf.FromContext(ctx).WithName("ended-session-guard").Error(err,
 			"Could not find the session of a token; letting it through", "oidcSession", oidcSessionID)
 		return "", false
