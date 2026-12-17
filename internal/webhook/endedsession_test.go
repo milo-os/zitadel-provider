@@ -254,3 +254,24 @@ func TestEndedSessionGuardDoesNotPauseAfterAnOutage(t *testing.T) {
 		t.Errorf("link lookups = %d, want 2; only refusals pause lookups", links.calls)
 	}
 }
+
+func TestEndedSessionGuardKeepsEndedSessionsDuringAPause(t *testing.T) {
+	links := &fakeSessionLinks{links: map[string]string{testOIDCSession: testLoginSess}, terminated: map[string]bool{testLoginSess: true}}
+	sessions := &fakeSessions{gone: map[string]bool{testLoginSess: true}}
+	g := NewEndedSessionGuard(links, sessions)
+
+	if !g.Ended(context.Background(), testJTI) {
+		t.Fatal("deleted session not ended")
+	}
+	// Another token's lookup is refused, which pauses lookups.
+	links.mu.Lock()
+	links.err = status.Error(codes.PermissionDenied, "No matching permissions found")
+	links.mu.Unlock()
+	if g.Ended(context.Background(), "V2_368400000000000003-at_1") {
+		t.Fatal("ended a token whose lookup was refused")
+	}
+
+	if !g.Ended(context.Background(), testJTI) {
+		t.Error("a remembered ended session was let through during the pause")
+	}
+}

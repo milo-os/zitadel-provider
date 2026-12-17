@@ -90,6 +90,10 @@ func (g *EndedSessionGuard) Ended(ctx context.Context, jti string) bool {
 		return false
 	}
 	log := logf.FromContext(ctx).WithName("ended-session-guard")
+	// Remembered verdicts need no lookup, so they hold during a pause.
+	if g.knownEnded(oidcSessionID) {
+		return true
+	}
 	if g.pausedAfterRefusal() {
 		return false
 	}
@@ -148,6 +152,19 @@ func (g *EndedSessionGuard) confirmTerminated(ctx context.Context, oidcSessionID
 	g.mu.Unlock()
 	log.Info("Refusing a token of a deleted session", "oidcSession", oidcSessionID, "session", sessionID)
 	return true
+}
+
+// knownEnded reports whether the OIDC session's sign-in session is already
+// remembered as ended, without any lookup.
+func (g *EndedSessionGuard) knownEnded(oidcSessionID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sessionID, known := g.linked[oidcSessionID]
+	if !known || sessionID == "" {
+		return false
+	}
+	_, ended := g.ended[sessionID]
+	return ended
 }
 
 // markLive trusts the session until liveSessionTTL has passed.
