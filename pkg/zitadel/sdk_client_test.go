@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -651,6 +652,42 @@ func TestMapZitadelSessionUnauthenticated(t *testing.T) {
 			s := c.mapZitadelSession(&sessionv2.Session{Factors: tt.factors})
 			if s.Unauthenticated != tt.want {
 				t.Errorf("Unauthenticated = %v, want %v", s.Unauthenticated, tt.want)
+			}
+		})
+	}
+}
+
+// Walks every factor the Zitadel client knows, so a factor added by a later
+// client version fails here until anyCheckVerified checks it too.
+func TestAnyCheckVerifiedCoversEveryFactor(t *testing.T) {
+	// The user factor only names the account; it is not a sign-in check.
+	const notASignInCheck = "user"
+	at := timestamppb.New(time.Date(2026, 12, 16, 22, 22, 9, 0, time.UTC))
+
+	fields := (&sessionv2.Factors{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		field := fields.Get(i)
+		name := string(field.Name())
+		if name == notASignInCheck {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			if field.Message() == nil {
+				t.Fatalf("factor %q is not a message; update anyCheckVerified and this test", name)
+			}
+			verifiedAt := field.Message().Fields().ByName("verified_at")
+			if verifiedAt == nil {
+				t.Fatalf("factor %q has no verified_at; update anyCheckVerified and this test", name)
+			}
+
+			factors := &sessionv2.Factors{}
+			msg := factors.ProtoReflect()
+			factor := msg.NewField(field).Message()
+			factor.Set(verifiedAt, protoreflect.ValueOfMessage(at.ProtoReflect()))
+			msg.Set(field, protoreflect.ValueOfMessage(factor))
+
+			if !anyCheckVerified(factors) {
+				t.Errorf("anyCheckVerified ignores a verified %q factor", name)
 			}
 		})
 	}
