@@ -13,6 +13,7 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/client/profile"
 	"github.com/zitadel/zitadel-go/v3/pkg/client"
 	"github.com/zitadel/zitadel-go/v3/pkg/client/middleware"
+	adminpb "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/admin"
 	filterv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/filter/v2"
 	idpv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/idp/v2"
 	objectv1 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object"
@@ -52,6 +53,7 @@ type SDKConfig struct {
 }
 
 type SDKClient struct {
+	admin  adminpb.AdminServiceClient
 	sess   sessionv2.SessionServiceClient
 	user   userv2.UserServiceClient
 	idp    idpv2.IdentityProviderServiceClient
@@ -148,6 +150,7 @@ func NewSDK(ctx context.Context, cfg SDKConfig) (*SDKClient, error) {
 
 	klog.V(2).Info("NewSDK: SessionServiceV2, UserServiceV2, IdpServiceV2, and OrganizationServiceV2 clients ready")
 	return &SDKClient{
+		admin:  cl.AdminService(),
 		sess:   cl.SessionServiceV2(),
 		user:   cl.UserServiceV2(),
 		idp:    cl.IdpServiceV2(),
@@ -266,6 +269,31 @@ func (c *SDKClient) GetSession(ctx context.Context, id string) (*Session, error)
 	res := c.mapZitadelSession(s)
 	klog.V(3).Infof("GetSession: session id=%q fetched (user=%q)", res.ID, res.UserID)
 	return &res, nil
+}
+
+// LoginSessionIDOfOIDCSession returns the sign-in session an OIDC session was
+// created from, read from the OIDC session's oidc_session.added event. An empty
+// ID means the OIDC session has no sign-in session, as for machine tokens.
+// Reading events needs the events.read permission.
+func (c *SDKClient) LoginSessionIDOfOIDCSession(ctx context.Context, oidcSessionID string) (string, error) {
+	r, err := c.admin.ListEvents(ctx, &adminpb.ListEventsRequest{
+		AggregateTypes: []string{"oidc_session"},
+		AggregateId:    oidcSessionID,
+		EventTypes:     []string{"oidc_session.added"},
+		Limit:          1,
+	})
+	if err != nil {
+		return "", fmt.Errorf("list events of OIDC session %q: %w", oidcSessionID, err)
+	}
+	events := r.GetEvents()
+	if len(events) == 0 {
+		return "", fmt.Errorf("no oidc_session.added event for OIDC session %q", oidcSessionID)
+	}
+	payload := events[0].GetPayload()
+	if payload == nil {
+		return "", fmt.Errorf("oidc_session.added event of OIDC session %q has no payload", oidcSessionID)
+	}
+	return payload.GetFields()["sessionID"].GetStringValue(), nil
 }
 
 // DeleteSession removes a session by ID.

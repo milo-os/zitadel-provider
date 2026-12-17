@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	adminpb "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/admin"
+	eventpb "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/event"
 	objectv1 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object"
 	sessionv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/session/v2"
 	userv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/user/v2"
@@ -15,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -688,6 +691,67 @@ func TestAnyCheckVerifiedCoversEveryFactor(t *testing.T) {
 
 			if !anyCheckVerified(factors) {
 				t.Errorf("anyCheckVerified ignores a verified %q factor", name)
+			}
+		})
+	}
+}
+
+// fakeAdminService answers ListEvents and records the last request.
+type fakeAdminService struct {
+	adminpb.AdminServiceClient
+	listEvents func(ctx context.Context, in *adminpb.ListEventsRequest, opts ...grpc.CallOption) (*adminpb.ListEventsResponse, error)
+	last       *adminpb.ListEventsRequest
+}
+
+func (f *fakeAdminService) ListEvents(ctx context.Context, in *adminpb.ListEventsRequest, opts ...grpc.CallOption) (*adminpb.ListEventsResponse, error) {
+	f.last = in
+	return f.listEvents(ctx, in, opts...)
+}
+
+func addedEvent(t *testing.T, payload map[string]any) *eventpb.Event {
+	t.Helper()
+	p, err := structpb.NewStruct(payload)
+	if err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	return &eventpb.Event{Payload: p}
+}
+
+func TestLoginSessionIDOfOIDCSession(t *testing.T) {
+	tests := []struct {
+		name    string
+		events  []*eventpb.Event
+		err     error
+		want    string
+		wantErr bool
+	}{
+		{name: "sign-in session", events: []*eventpb.Event{addedEvent(t, map[string]any{"sessionID": "368399", "userID": "u1"})}, want: "368399"},
+		{name: "no sign-in session", events: []*eventpb.Event{addedEvent(t, map[string]any{"userID": "u1"})}, want: ""},
+		{name: "no added event", events: nil, wantErr: true},
+		{name: "event without payload", events: []*eventpb.Event{{}}, wantErr: true},
+		{name: "call fails", err: status.Error(codes.PermissionDenied, "No matching permissions found"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			admin := &fakeAdminService{listEvents: func(context.Context, *adminpb.ListEventsRequest, ...grpc.CallOption) (*adminpb.ListEventsResponse, error) {
+				if tt.err != nil {
+					return nil, tt.err
+				}
+				return &adminpb.ListEventsResponse{Events: tt.events}, nil
+			}}
+			c := &SDKClient{admin: admin}
+			got, err := c.LoginSessionIDOfOIDCSession(context.Background(), "V2_368400")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+			req := admin.last
+			if req.GetAggregateId() != "V2_368400" ||
+				len(req.GetAggregateTypes()) != 1 || req.GetAggregateTypes()[0] != "oidc_session" ||
+				len(req.GetEventTypes()) != 1 || req.GetEventTypes()[0] != "oidc_session.added" {
+				t.Errorf("request = %v; want the oidc_session.added event of V2_368400", req)
 			}
 		})
 	}

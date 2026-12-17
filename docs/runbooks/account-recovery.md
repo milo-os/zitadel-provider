@@ -76,7 +76,7 @@ interchangeable, and Zitadel will not tell you when you have swapped them.
 | Flag | Key type | `type` in the JSON | Carries | Used for |
 |---|---|---|---|---|
 | `--zitadel-private-key` | Application key | `application` | `clientId`, `appId`, `keyId` | Token introspection, i.e. the TokenReview path |
-| `--zitadel-service-account-key` | Service account key | `serviceaccount` | `userId`, `keyId` | Calling the Zitadel API. Today only account recovery, which mints the registration code |
+| `--zitadel-service-account-key` | Service account key | `serviceaccount` | `userId`, `keyId` | Calling the Zitadel API: account recovery, which mints the registration code; TokenReview's check that a ServiceAccount-shaped subject is a machine; and TokenReview's check that a token's session still exists. The session check reads events, which needs `events.read` (`IAM_OWNER` or `IAM_OWNER_VIEWER`); without it, tokens are let through and the webhook logs the refusal |
 
 The introspector reads `clientId` and `keyId` off its key and introspects tokens with
 them. The recovery client goes through `zitadel.NewSDK`, which builds a JWT-profile

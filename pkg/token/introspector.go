@@ -34,6 +34,9 @@ type IntrospectionData struct {
 	Email    string `json:"email,omitempty"`
 	Username string `json:"username,omitempty"`
 	ClientID string `json:"client_id,omitempty"`
+	// JTI is the token ID. For tokens from a sign-in Zitadel gives it the form
+	// <oidcSessionID>-<accessTokenID>.
+	JTI string `json:"jti,omitempty"`
 
 	// EmailVerified mirrors the OIDC email_verified claim.
 	//
