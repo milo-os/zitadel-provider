@@ -1,6 +1,6 @@
 # Session refresh index
 
-A device stays signed in on its refresh token long after Zitadel's sign-in session expires. auth-ui gives each session a 12 hour lifetime, while a refresh token lasts up to 30 days. Zitadel's session alone would mark a device that is still signed in as expired, and its change date never moves when the device refreshes.
+A device stays signed in on its refresh token long after Zitadel's sign-in session expires. auth-ui gives each session a 12 hour lifetime, while a refresh token lasts up to 90 days by Zitadel's default, or less where the instance lowers it. Zitadel's session alone would mark a device that is still signed in as expired, and its change date never moves when the device refreshes.
 
 The apiserver keeps an in-memory index of the refresh tokens issued for each sign-in session, and the `Session` kind reports from it.
 
@@ -39,5 +39,5 @@ Reading events needs `events.read` (`IAM_OWNER` or `IAM_OWNER_VIEWER`) on the ke
 | Flag | Default | Meaning |
 |---|---|---|
 | `--session-refresh-index` | `true` | Turn the index on |
-| `--session-refresh-index-lookback` | `720h` | How far back to read on start; at least the longest refresh token lifetime |
+| `--session-refresh-index-lookback` | `2160h` | How far back to read on start; at least the longest refresh token lifetime |
 | `--session-refresh-index-poll-interval` | `30s` | How often to read new events |

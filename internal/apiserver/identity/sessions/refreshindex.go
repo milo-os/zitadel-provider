@@ -12,9 +12,10 @@ import (
 
 const (
 	// DefaultRefreshIndexLookback is how far back the index reads events on
-	// start. It matches the longest refresh token lifetime, so every token
-	// that can still work was issued inside it.
-	DefaultRefreshIndexLookback = 30 * 24 * time.Hour
+	// start. It matches Zitadel's default absolute refresh token lifetime of
+	// 90 days, the longest a token can work unless the instance raises it, so
+	// every token that can still work was issued inside it.
+	DefaultRefreshIndexLookback = 90 * 24 * time.Hour
 
 	// DefaultRefreshIndexPollInterval is how often the index reads new events.
 	DefaultRefreshIndexPollInterval = 30 * time.Second
