@@ -62,6 +62,7 @@ type webhookDeps struct {
 
 	serviceAccountEmailSuffix string
 	machines                  *webhook.MachineConfirmer
+	sessions                  *webhook.EndedSessionGuard
 	directClient              client.Client
 	allowedClients            []string
 	newMinter                 func(context.Context, *config.WebhookServerConfig) (passkeyCodeMinter, error)
@@ -88,17 +89,19 @@ func newRecoveryMinter(ctx context.Context, cfg *config.WebhookServerConfig) (pa
 	})
 }
 
-// newMachineConfirmer builds the Zitadel client TokenReview uses to confirm that
-// a ServiceAccount-shaped subject is a machine. Without one nothing is confirmed,
-// and those tokens keep the human email verdict.
-func newMachineConfirmer(ctx context.Context, log logr.Logger, cfg *config.WebhookServerConfig) *webhook.MachineConfirmer {
+// newZitadelLookups builds the Zitadel client TokenReview reads from: the
+// machine confirmer, which confirms that a ServiceAccount-shaped subject is a
+// machine, and the guard that refuses tokens of deleted sessions. Without a
+// client nothing is confirmed, those tokens keep the human email verdict, and
+// no token is refused for its session.
+func newZitadelLookups(ctx context.Context, log logr.Logger, cfg *config.WebhookServerConfig) (*webhook.MachineConfirmer, *webhook.EndedSessionGuard) {
 	if cfg.ZitadelServiceAccountKey == "" {
-		log.Info("No --zitadel-service-account-key; ServiceAccount tokens keep the human email verdict")
-		return nil
+		log.Info("No --zitadel-service-account-key; ServiceAccount tokens keep the human email verdict and tokens are not checked against their session")
+		return nil, nil
 	}
 	if err := validateServiceAccountKey(cfg.ZitadelServiceAccountKey); err != nil {
-		log.Error(err, "ServiceAccount tokens keep the human email verdict")
-		return nil
+		log.Error(err, "ServiceAccount tokens keep the human email verdict and tokens are not checked against their session")
+		return nil, nil
 	}
 	sdk, err := zitadel.NewSDK(ctx, zitadel.SDKConfig{
 		Domain:  cfg.ZitadelDomain,
@@ -106,10 +109,10 @@ func newMachineConfirmer(ctx context.Context, log logr.Logger, cfg *config.Webho
 		KeyPath: cfg.ZitadelServiceAccountKey,
 	})
 	if err != nil {
-		log.Error(err, "Could not build the Zitadel client; ServiceAccount tokens keep the human email verdict")
-		return nil
+		log.Error(err, "Could not build the Zitadel client; ServiceAccount tokens keep the human email verdict and tokens are not checked against their session")
+		return nil, nil
 	}
-	return webhook.NewMachineConfirmer(sdk)
+	return webhook.NewMachineConfirmer(sdk), webhook.NewEndedSessionGuard(sdk, sdk)
 }
 
 // registerEndpoints wires up every route. It must not fail: a recovery endpoint that
@@ -123,7 +126,7 @@ func registerEndpoints(
 ) {
 	reg = shutdownSafeRegistrar{reg}
 
-	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users, deps.serviceAccountEmailSuffix, deps.machines)
+	webhookv1 := webhook.NewAuthenticationWebhookV1(deps.introspector, deps.users, deps.serviceAccountEmailSuffix, deps.machines, deps.sessions)
 	reg.Register(webhookv1.Endpoint, webhookv1)
 
 	if cfg.EmailVerificationTemplate != "" {

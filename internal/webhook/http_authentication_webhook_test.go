@@ -79,7 +79,7 @@ func generateCredentialsFile(t *testing.T) string {
 // buildTestHandler returns the HTTP handler under test along with the
 // underlying introspection test server so that the caller can control the
 // server's behaviour.
-func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]any, users client.Reader, machines *MachineConfirmer) (http.Handler, *httptest.Server) {
+func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]any, users client.Reader, machines *MachineConfirmer, sessions *EndedSessionGuard) (http.Handler, *httptest.Server) {
 	t.Helper()
 
 	// Create a fake Zitadel introspection endpoint.
@@ -100,7 +100,7 @@ func buildTestHandler(t *testing.T, responseStatus int, responseBody map[string]
 		t.Fatalf("create introspector: %v", err)
 	}
 
-	handler := NewAuthenticationWebhookV1(introspector, users, "identity.miloapis.com", machines)
+	handler := NewAuthenticationWebhookV1(introspector, users, "identity.miloapis.com", machines, sessions)
 	return handler, introspectionSrv
 }
 
@@ -508,6 +508,29 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			expectRegistrationApproval: "Rejected",
 			expectEmailVerified:        nil,
 		},
+		{
+			name:                       "token of a deleted session is denied",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "my-user", "email": "user@example.com", "jti": testJTI},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        false,
+			expectErrorSubstring:       "session has ended",
+			expectRegistrationApproval: "Rejected",
+			expectEmailVerified:        nil,
+		},
+		{
+			name:                       "token of a session that still exists is allowed",
+			method:                     http.MethodPost,
+			token:                      validToken,
+			introspectionStatus:        http.StatusOK,
+			introspectionPayload:       map[string]any{"active": true, "sub": "my-user", "email": "user@example.com", "jti": "V2_368400000000000009-at_1"},
+			expectHTTPCode:             http.StatusOK,
+			expectAuthenticated:        true,
+			expectRegistrationApproval: "Approved",
+			expectEmailVerified:        ptr("false"),
+		},
 	}
 
 	for _, tc := range tests {
@@ -538,7 +561,14 @@ func TestHttpTokenAuthenticationWebhook(t *testing.T) {
 			if tc.noMachineConfirmer {
 				machines = nil
 			}
-			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload, reader, machines)
+			sessions := NewEndedSessionGuard(
+				&fakeSessionLinks{
+					links:      map[string]string{testOIDCSession: testLoginSess, "V2_368400000000000009": "live-session"},
+					terminated: map[string]bool{testLoginSess: true},
+				},
+				&fakeSessions{gone: map[string]bool{testLoginSess: true}},
+			)
+			handler, srv := buildTestHandler(t, tc.introspectionStatus, tc.introspectionPayload, reader, machines, sessions)
 			defer srv.Close()
 
 			// Build request.

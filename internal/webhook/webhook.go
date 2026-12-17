@@ -20,7 +20,8 @@ type Webhook struct {
 // serviceAccountEmailSuffix is the domain suffix the ServiceAccount controller
 // gives machine users' email addresses (--email-address-suffix there).
 // machines confirms such a subject with Zitadel; nil confirms none.
-func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader, serviceAccountEmailSuffix string, machines *MachineConfirmer) *Webhook {
+// sessions refuses tokens whose sign-in session was deleted; nil refuses none.
+func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.Reader, serviceAccountEmailSuffix string, machines *MachineConfirmer, sessions *EndedSessionGuard) *Webhook {
 	return &Webhook{
 		Handler: HandlerFunc(func(ctx context.Context, request Request) Response {
 			log := logf.Log.WithName("authentication-webhook").WithValues()
@@ -43,6 +44,13 @@ func NewAuthenticationWebhookV1(introspector *token.Introspector, users client.R
 				// Token is valid syntactically but *inactive* (revoked or expired).
 				log.Info("Authentication failed: JWT token is not active (revoked or expired)")
 				return Denied("jwt token is not active")
+			}
+
+			// Zitadel keeps refreshing tokens of a deleted session, and introspection
+			// accepts the new ones, so refuse them here.
+			if sessions.Ended(ctx, claims.JTI) {
+				log.Info("Authentication failed: the token's session has ended", "sub", claims.Sub)
+				return Denied("the token's session has ended")
 			}
 
 			// At this point the token is active – determine the username.
