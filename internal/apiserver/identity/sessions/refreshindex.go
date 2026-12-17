@@ -26,7 +26,8 @@ const (
 	refreshIndexPageSize = 1000
 )
 
-// OIDCSessionEventLister reads oidc_session events, oldest first.
+// OIDCSessionEventLister reads oidc_session events created strictly after
+// from, oldest first.
 type OIDCSessionEventLister interface {
 	ListOIDCSessionEvents(ctx context.Context, from time.Time, limit uint32) ([]zitadel.OIDCSessionEvent, error)
 }
@@ -185,11 +186,17 @@ func (x *RefreshIndex) Sync(ctx context.Context) error {
 		if len(events) < refreshIndexPageSize {
 			break
 		}
-		next := events[len(events)-1].CreatedAt
+		// Zitadel returns events strictly after from, and the events of one
+		// command share a creation date, so the next page starts just before
+		// the last date read. Events at that date come back again, which
+		// apply ignores.
+		last := events[len(events)-1].CreatedAt
+		next := last.Add(-time.Microsecond)
 		if !next.After(from) {
-			// A full page sharing one creation date: step past it rather
-			// than reading the same page forever.
-			next = from.Add(time.Microsecond)
+			// More than a page of events share one creation date. Step past
+			// it rather than reading the same page forever.
+			klog.InfoS("Skipping events past a full page that share one creation date", "createdAt", last)
+			next = last
 		}
 		from = next
 	}

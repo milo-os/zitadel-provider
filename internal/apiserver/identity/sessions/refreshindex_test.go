@@ -15,7 +15,7 @@ const (
 	testIdle     = 336 * time.Hour
 )
 
-// eventLog serves events like admin.ListEvents: created at or after from,
+// eventLog serves events like admin.ListEvents: created strictly after from,
 // oldest first, at most limit.
 type eventLog struct {
 	events []zitadel.OIDCSessionEvent
@@ -37,7 +37,7 @@ func (l *eventLog) ListOIDCSessionEvents(_ context.Context, from time.Time, limi
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].CreatedAt.Before(sorted[j].CreatedAt) })
 	var out []zitadel.OIDCSessionEvent
 	for _, ev := range sorted {
-		if !ev.CreatedAt.Before(from) && uint32(len(out)) < limit {
+		if ev.CreatedAt.After(from) && uint32(len(out)) < limit {
 			out = append(out, ev)
 		}
 	}
@@ -272,5 +272,20 @@ func TestRefreshIndexDropsEntriesWithoutATokenAfterTheLookback(t *testing.T) {
 	}
 	if _, ok := x.oidc["V2_new"]; !ok {
 		t.Fatal("recent entry without a refresh token was dropped")
+	}
+}
+
+func TestRefreshIndexReadsEventsSharingADateAcrossAPage(t *testing.T) {
+	// The page ends on a renewal, and the revoke written with the same date
+	// falls on the next page.
+	shared := testNow.Add(-time.Minute)
+	events := signIn("V2_a", "s-1", testNow.Add(-2*time.Hour))
+	for i := len(events); i < refreshIndexPageSize-1; i++ {
+		events = append(events, renew("V2_a", testNow.Add(-time.Hour).Add(time.Duration(i)*time.Millisecond)))
+	}
+	events = append(events, renew("V2_a", shared), revoke("V2_a", shared))
+	x := syncedIndex(t, events...)
+	if _, _, ok := x.Lookup("s-1", testNow); ok {
+		t.Fatal("Lookup() ok: the revoke on the next page was missed")
 	}
 }

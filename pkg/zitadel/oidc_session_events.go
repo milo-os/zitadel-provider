@@ -36,8 +36,9 @@ type OIDCSessionEvent struct {
 	IdleLifetime time.Duration
 }
 
-// ListOIDCSessionEvents returns up to limit oidc_session events created at or
-// after from, oldest first. Reading events needs the events.read permission.
+// ListOIDCSessionEvents returns up to limit oidc_session events created
+// strictly after from, oldest first. Events written by one command share a
+// creation date. Reading events needs the events.read permission.
 func (c *SDKClient) ListOIDCSessionEvents(ctx context.Context, from time.Time, limit uint32) ([]OIDCSessionEvent, error) {
 	r, err := c.admin.ListEvents(ctx, &adminpb.ListEventsRequest{
 		AggregateTypes:     []string{oidcSessionAggregateType},
