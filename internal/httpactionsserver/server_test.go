@@ -44,7 +44,7 @@ func (m *mockZitadelAPI) ListUserMetadata(ctx context.Context, userID string) ([
 	return nil, nil
 }
 
-func (m *mockZitadelAPI) ListSessions(ctx context.Context, userID string) ([]zitadel.Session, error) {
+func (m *mockZitadelAPI) ListSessions(ctx context.Context, userID string, _ zitadel.ListSessionsOptions) ([]zitadel.Session, error) {
 	if m.listSessionsFunc != nil {
 		return m.listSessionsFunc(ctx, userID)
 	}
@@ -707,6 +707,53 @@ func TestSessionAddedHandler(t *testing.T) {
 					UserAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/120.0",
 					CreatedAt: time.Now().Add(-1 * time.Hour),
 				},
+			},
+			wantSuspicious: false,
+		},
+		{
+			name: "Unverified session from the same new device does not hide the new IP (suspicious)",
+			reqPayload: sessionAddedRequest{
+				AggregateID: "sess-curr",
+				EventType:   "oidc_session.added",
+				UserID:      "user-1",
+				EventPayload: struct {
+					UserID    string     `json:"userID"`
+					SessionID string     `json:"sessionID"`
+					UserAgent *userAgent `json:"userAgent"`
+				}{
+					UserID:    "user-1",
+					UserAgent: &userAgent{IP: "2.2.2.2", Description: macChrome153, FingerprintID: "fp-new"},
+				},
+			},
+			mockSessions: []zitadel.Session{
+				{ID: "sess-curr", UserID: "user-1", IP: "2.2.2.2", UserAgent: macChrome153, FingerprintID: "fp-new", CreatedAt: time.Now()},
+				// Created seconds earlier on the same device when the user typed
+				// their login name, then left behind when they picked Google.
+				{ID: "sess-identifier", UserID: "user-1", IP: "2.2.2.2", UserAgent: macChrome153, FingerprintID: "fp-new", CreatedAt: time.Now().Add(-10 * time.Second), Unauthenticated: true},
+				{ID: "sess-prev", UserID: "user-1", IP: "1.1.1.1", UserAgent: macChrome153, FingerprintID: "fp-old", CreatedAt: time.Now().Add(-24 * time.Hour)},
+			},
+			wantSuspicious: true,
+			wantDevice:     "Mac",
+			wantBrowser:    "Chrome",
+		},
+		{
+			name: "Only unverified earlier sessions counts as a first sign-in (not suspicious)",
+			reqPayload: sessionAddedRequest{
+				AggregateID: "sess-curr",
+				EventType:   "oidc_session.added",
+				UserID:      "user-1",
+				EventPayload: struct {
+					UserID    string     `json:"userID"`
+					SessionID string     `json:"sessionID"`
+					UserAgent *userAgent `json:"userAgent"`
+				}{
+					UserID:    "user-1",
+					UserAgent: &userAgent{IP: "2.2.2.2", Description: macChrome153},
+				},
+			},
+			mockSessions: []zitadel.Session{
+				{ID: "sess-curr", UserID: "user-1", IP: "2.2.2.2", UserAgent: macChrome153, CreatedAt: time.Now()},
+				{ID: "sess-typed-elsewhere", UserID: "user-1", IP: "9.9.9.9", UserAgent: macFirefox131, CreatedAt: time.Now().Add(-time.Hour), Unauthenticated: true},
 			},
 			wantSuspicious: false,
 		},

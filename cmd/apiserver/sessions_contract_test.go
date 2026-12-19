@@ -44,7 +44,7 @@ type sessionsByUser struct {
 	sessions map[string][]zitadel.Session
 }
 
-func (f sessionsByUser) ListSessions(_ context.Context, userID string) ([]zitadel.Session, error) {
+func (f sessionsByUser) ListSessions(_ context.Context, userID string, _ zitadel.ListSessionsOptions) ([]zitadel.Session, error) {
 	return f.sessions[userID], nil
 }
 

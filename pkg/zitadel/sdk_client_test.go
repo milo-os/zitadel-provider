@@ -8,11 +8,16 @@ import (
 	"testing"
 	"time"
 
+	adminpb "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/admin"
+	eventpb "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/event"
+	objectv1 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/object"
 	sessionv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/session/v2"
 	userv2 "github.com/zitadel/zitadel-go/v3/pkg/client/zitadel/user/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -511,7 +516,7 @@ func TestListSessionsPaginates(t *testing.T) {
 	}}
 	c := &SDKClient{sess: fake}
 
-	got, err := c.ListSessions(context.Background(), "u-1")
+	got, err := c.ListSessions(context.Background(), "u-1", ListSessionsOptions{})
 	if err != nil {
 		t.Fatalf("ListSessions() error: %v", err)
 	}
@@ -528,6 +533,9 @@ func TestListSessionsPaginates(t *testing.T) {
 		}
 		if req.GetSortingColumn() != sessionv2.SessionFieldName_SESSION_FIELD_NAME_CREATION_DATE {
 			t.Errorf("request %d sorting column = %v, want creation date", i, req.GetSortingColumn())
+		}
+		if len(req.GetQueries()) != 1 {
+			t.Errorf("request %d has %d queries, want only the user query", i, len(req.GetQueries()))
 		}
 		if uid := req.GetQueries()[0].GetUserIdQuery().GetId(); uid != "u-1" {
 			t.Errorf("request %d user query = %q, want u-1", i, uid)
@@ -551,7 +559,7 @@ func TestListSessionsExactPageMakesOneMoreCall(t *testing.T) {
 		}
 		return &sessionv2.ListSessionsResponse{Sessions: page}, nil
 	}}
-	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1")
+	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1", ListSessionsOptions{})
 	if err != nil {
 		t.Fatalf("ListSessions() error: %v", err)
 	}
@@ -560,11 +568,54 @@ func TestListSessionsExactPageMakesOneMoreCall(t *testing.T) {
 	}
 }
 
+func TestListSessionsCreatedSinceAddsCreationDateQuery(t *testing.T) {
+	since := time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC)
+	var requests []*sessionv2.ListSessionsRequest
+	fake := &fakeSessionService{listSessions: func(_ context.Context, in *sessionv2.ListSessionsRequest, _ ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
+		requests = append(requests, in)
+		if in.GetQuery().GetOffset() > 0 {
+			return &sessionv2.ListSessionsResponse{Sessions: []*sessionv2.Session{{Id: "last"}}}, nil
+		}
+		page := make([]*sessionv2.Session, listSessionsPageSize)
+		for i := range page {
+			page[i] = &sessionv2.Session{Id: fmt.Sprintf("s-%d", i)}
+		}
+		return &sessionv2.ListSessionsResponse{Sessions: page}, nil
+	}}
+
+	got, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1", ListSessionsOptions{CreatedSince: since})
+	if err != nil {
+		t.Fatalf("ListSessions() error: %v", err)
+	}
+	if len(got) != listSessionsPageSize+1 || len(requests) != 2 {
+		t.Fatalf("got %d sessions in %d requests, want %d in 2", len(got), len(requests), listSessionsPageSize+1)
+	}
+	for i, req := range requests {
+		qs := req.GetQueries()
+		if len(qs) != 2 {
+			t.Fatalf("request %d has %d queries, want user and creation date", i, len(qs))
+		}
+		if uid := qs[0].GetUserIdQuery().GetId(); uid != "u-1" {
+			t.Errorf("request %d user query = %q, want u-1", i, uid)
+		}
+		cq := qs[1].GetCreationDateQuery()
+		if cq == nil {
+			t.Fatalf("request %d second query = %v, want a creation date query", i, qs[1])
+		}
+		if !cq.GetCreationDate().AsTime().Equal(since) {
+			t.Errorf("request %d creation date = %v, want %v", i, cq.GetCreationDate().AsTime(), since)
+		}
+		if cq.GetMethod() != objectv1.TimestampQueryMethod_TIMESTAMP_QUERY_METHOD_GREATER_OR_EQUALS {
+			t.Errorf("request %d method = %v, want GREATER_OR_EQUALS", i, cq.GetMethod())
+		}
+	}
+}
+
 func TestListSessionsPropagatesError(t *testing.T) {
 	fake := &fakeSessionService{listSessions: func(context.Context, *sessionv2.ListSessionsRequest, ...grpc.CallOption) (*sessionv2.ListSessionsResponse, error) {
 		return nil, status.Error(codes.Unavailable, "down")
 	}}
-	if _, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1"); status.Code(err) != codes.Unavailable {
+	if _, err := (&SDKClient{sess: fake}).ListSessions(context.Background(), "u-1", ListSessionsOptions{}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("err = %v, want Unavailable", err)
 	}
 }
@@ -577,5 +628,169 @@ func TestMapZitadelSessionExpiration(t *testing.T) {
 	}
 	if got := c.mapZitadelSession(&sessionv2.Session{Id: "b"}); got.ExpiresAt != nil {
 		t.Errorf("ExpiresAt = %v, want nil", got.ExpiresAt)
+	}
+}
+
+func TestMapZitadelSessionUnauthenticated(t *testing.T) {
+	c := &SDKClient{}
+	at := timestamppb.New(time.Date(2026, 12, 16, 22, 22, 9, 0, time.UTC))
+	tests := []struct {
+		name    string
+		factors *sessionv2.Factors
+		want    bool
+	}{
+		{"nil factors", nil, true},
+		{"user factor only", &sessionv2.Factors{User: &sessionv2.UserFactor{Id: "u1", VerifiedAt: at}}, true},
+		{"password checked", &sessionv2.Factors{Password: &sessionv2.PasswordFactor{VerifiedAt: at}}, false},
+		{"passkey checked", &sessionv2.Factors{WebAuthN: &sessionv2.WebAuthNFactor{VerifiedAt: at}}, false},
+		{"identity provider checked", &sessionv2.Factors{Intent: &sessionv2.IntentFactor{VerifiedAt: at}}, false},
+		{"TOTP checked", &sessionv2.Factors{Totp: &sessionv2.TOTPFactor{VerifiedAt: at}}, false},
+		{"SMS code checked", &sessionv2.Factors{OtpSms: &sessionv2.OTPFactor{VerifiedAt: at}}, false},
+		{"email code checked", &sessionv2.Factors{OtpEmail: &sessionv2.OTPFactor{VerifiedAt: at}}, false},
+		{"recovery code checked", &sessionv2.Factors{RecoveryCode: &sessionv2.RecoveryCodeFactor{VerifiedAt: at}}, false},
+		{"passkey challenge armed but not answered", &sessionv2.Factors{WebAuthN: &sessionv2.WebAuthNFactor{}}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := c.mapZitadelSession(&sessionv2.Session{Factors: tt.factors})
+			if s.Unauthenticated != tt.want {
+				t.Errorf("Unauthenticated = %v, want %v", s.Unauthenticated, tt.want)
+			}
+		})
+	}
+}
+
+// Walks every factor the Zitadel client knows, so a factor added by a later
+// client version fails here until anyCheckVerified checks it too.
+func TestAnyCheckVerifiedCoversEveryFactor(t *testing.T) {
+	// The user factor only names the account; it is not a sign-in check.
+	const notASignInCheck = "user"
+	at := timestamppb.New(time.Date(2026, 12, 16, 22, 22, 9, 0, time.UTC))
+
+	fields := (&sessionv2.Factors{}).ProtoReflect().Descriptor().Fields()
+	for i := 0; i < fields.Len(); i++ {
+		field := fields.Get(i)
+		name := string(field.Name())
+		if name == notASignInCheck {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			if field.Message() == nil {
+				t.Fatalf("factor %q is not a message; update anyCheckVerified and this test", name)
+			}
+			verifiedAt := field.Message().Fields().ByName("verified_at")
+			if verifiedAt == nil {
+				t.Fatalf("factor %q has no verified_at; update anyCheckVerified and this test", name)
+			}
+
+			factors := &sessionv2.Factors{}
+			msg := factors.ProtoReflect()
+			factor := msg.NewField(field).Message()
+			factor.Set(verifiedAt, protoreflect.ValueOfMessage(at.ProtoReflect()))
+			msg.Set(field, protoreflect.ValueOfMessage(factor))
+
+			if !anyCheckVerified(factors) {
+				t.Errorf("anyCheckVerified ignores a verified %q factor", name)
+			}
+		})
+	}
+}
+
+// fakeAdminService answers ListEvents and records the last request.
+type fakeAdminService struct {
+	adminpb.AdminServiceClient
+	listEvents func(ctx context.Context, in *adminpb.ListEventsRequest, opts ...grpc.CallOption) (*adminpb.ListEventsResponse, error)
+	last       *adminpb.ListEventsRequest
+}
+
+func (f *fakeAdminService) ListEvents(ctx context.Context, in *adminpb.ListEventsRequest, opts ...grpc.CallOption) (*adminpb.ListEventsResponse, error) {
+	f.last = in
+	return f.listEvents(ctx, in, opts...)
+}
+
+func addedEvent(t *testing.T, payload map[string]any) *eventpb.Event {
+	t.Helper()
+	p, err := structpb.NewStruct(payload)
+	if err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	return &eventpb.Event{Payload: p}
+}
+
+func TestLoginSessionIDOfOIDCSession(t *testing.T) {
+	tests := []struct {
+		name    string
+		events  []*eventpb.Event
+		err     error
+		want    string
+		wantErr bool
+	}{
+		{name: "sign-in session", events: []*eventpb.Event{addedEvent(t, map[string]any{"sessionID": "368399", "userID": "u1"})}, want: "368399"},
+		{name: "no sign-in session", events: []*eventpb.Event{addedEvent(t, map[string]any{"userID": "u1"})}, want: ""},
+		{name: "no added event", events: nil, wantErr: true},
+		{name: "event without payload", events: []*eventpb.Event{{}}, wantErr: true},
+		{name: "call fails", err: status.Error(codes.PermissionDenied, "No matching permissions found"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			admin := &fakeAdminService{listEvents: func(context.Context, *adminpb.ListEventsRequest, ...grpc.CallOption) (*adminpb.ListEventsResponse, error) {
+				if tt.err != nil {
+					return nil, tt.err
+				}
+				return &adminpb.ListEventsResponse{Events: tt.events}, nil
+			}}
+			c := &SDKClient{admin: admin}
+			got, err := c.LoginSessionIDOfOIDCSession(context.Background(), "V2_368400")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+			req := admin.last
+			if req.GetAggregateId() != "V2_368400" ||
+				len(req.GetAggregateTypes()) != 1 || req.GetAggregateTypes()[0] != "oidc_session" ||
+				len(req.GetEventTypes()) != 1 || req.GetEventTypes()[0] != "oidc_session.added" {
+				t.Errorf("request = %v; want the oidc_session.added event of V2_368400", req)
+			}
+		})
+	}
+}
+
+func TestSessionTerminated(t *testing.T) {
+	tests := []struct {
+		name    string
+		events  []*eventpb.Event
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		{name: "terminated", events: []*eventpb.Event{{}}, want: true},
+		{name: "never terminated", events: nil, want: false},
+		{name: "call fails", err: status.Error(codes.PermissionDenied, "No matching permissions found"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			admin := &fakeAdminService{listEvents: func(context.Context, *adminpb.ListEventsRequest, ...grpc.CallOption) (*adminpb.ListEventsResponse, error) {
+				if tt.err != nil {
+					return nil, tt.err
+				}
+				return &adminpb.ListEventsResponse{Events: tt.events}, nil
+			}}
+			c := &SDKClient{admin: admin}
+			got, err := c.SessionTerminated(context.Background(), "368399")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+			req := admin.last
+			if req.GetAggregateId() != "368399" ||
+				len(req.GetAggregateTypes()) != 1 || req.GetAggregateTypes()[0] != "session" ||
+				len(req.GetEventTypes()) != 1 || req.GetEventTypes()[0] != "session.terminated" {
+				t.Errorf("request = %v; want the session.terminated event of 368399", req)
+			}
+		})
 	}
 }

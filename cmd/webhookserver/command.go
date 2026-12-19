@@ -223,6 +223,7 @@ func runWebhookServer(cfg *config.WebhookServerConfig) error {
 	log.Info("Setting up webhook server")
 	hookServer := mgr.GetWebhookServer()
 
+	machines, sessions := newZitadelLookups(ctx, log, cfg)
 	registerEndpoints(ctx, hookServer, log, cfg, webhookDeps{
 		introspector:   introspector,
 		users:          mgr.GetClient(),
@@ -231,7 +232,8 @@ func runWebhookServer(cfg *config.WebhookServerConfig) error {
 		newMinter:      newRecoveryMinter,
 
 		serviceAccountEmailSuffix: cfg.ServiceAccountEmailSuffix,
-		machines:                  newMachineConfirmer(ctx, log, cfg),
+		machines:                  machines,
+		sessions:                  sessions,
 	})
 
 	log.Info("Starting manager")
