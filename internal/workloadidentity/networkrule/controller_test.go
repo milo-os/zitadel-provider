@@ -280,11 +280,19 @@ func TestReconcileWithoutTheNetworkKind(t *testing.T) {
 
 // TestAnAcceptedRuleKeepsItsStatusWhileTheNetworkKindIsUnserved: a project between versions of the network kind
 // must not end every session; the pass fails and is retried, and the status stays as it was.
+// acceptedRule is aRule as the controller left it once accepted: Ready at its generation, with the uids recorded.
+func acceptedRule() *iamv1alpha1.WorkloadIdentityNetworkRule {
+	r := aRule()
+	r.Status.IssuerUID, r.Status.NetworkUID = "uid-iss", "uid-net"
+	r.Status.ObservedGeneration, r.Status.IssuerObservedGeneration = r.Generation, 1
+	r.Status.Conditions = []metav1.Condition{{Type: iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition,
+		Status: metav1.ConditionTrue, Reason: iamv1alpha1.WorkloadIdentityNetworkRuleAcceptedReason,
+		ObservedGeneration: r.Generation, LastTransitionTime: metav1.Now()}}
+	return r
+}
+
 func TestAnAcceptedRuleKeepsItsStatusWhileTheNetworkKindIsUnserved(t *testing.T) {
-	accepted := aRule()
-	accepted.Status.IssuerUID, accepted.Status.NetworkUID = "uid-iss", "uid-net"
-	accepted.Status.Conditions = []metav1.Condition{{Type: iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition,
-		Status: metav1.ConditionTrue, Reason: iamv1alpha1.WorkloadIdentityNetworkRuleAcceptedReason, LastTransitionTime: metav1.Now()}}
+	accepted := acceptedRule()
 	cl := fake.NewClientBuilder().WithScheme(testScheme(t, true)).
 		WithObjects(readyIssuer(), accepted).WithInterceptorFuncs(unservedNetworks).
 		WithStatusSubresource(&iamv1alpha1.WorkloadIdentityNetworkRule{}).Build()
@@ -299,6 +307,62 @@ func TestAnAcceptedRuleKeepsItsStatusWhileTheNetworkKindIsUnserved(t *testing.T)
 	}
 	if !meta.IsStatusConditionTrue(got.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition) {
 		t.Fatalf("an accepted rule lost Ready while the network kind was unserved: %+v", got.Status.Conditions)
+	}
+}
+
+// TestAnIssuerWithdrawalReachesARuleWhileTheNetworkKindIsUnserved: only the network side is held while the kind is
+// unserved. Disabling, deleting or losing the issuer, which doesn't change the rule's generation, still takes the rule
+// out of use, and the pass then succeeds.
+func TestAnIssuerWithdrawalReachesARuleWhileTheNetworkKindIsUnserved(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		issuer func() []ctrl.Object
+		reason string
+	}{
+		{"disabled", func() []ctrl.Object {
+			iss := readyIssuer()
+			iss.Spec.Disabled = true
+			return []ctrl.Object{iss}
+		}, iamv1alpha1.WorkloadIdentityNetworkRuleIssuerNotReadyReason},
+		{"not Ready", func() []ctrl.Object {
+			iss := readyIssuer()
+			iss.Status.Conditions[0].Status, iss.Status.Conditions[0].Reason = metav1.ConditionFalse, "KeySetStale"
+			return []ctrl.Object{iss}
+		}, iamv1alpha1.WorkloadIdentityNetworkRuleIssuerNotReadyReason},
+		{"being deleted", func() []ctrl.Object {
+			iss := readyIssuer()
+			iss.Finalizers = []string{"test.miloapis.com/hold"}
+			iss.DeletionTimestamp = &metav1.Time{Time: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
+			return []ctrl.Object{iss}
+		}, iamv1alpha1.WorkloadIdentityNetworkRuleIssuerNotFoundReason},
+		{"deleted", func() []ctrl.Object { return nil }, iamv1alpha1.WorkloadIdentityNetworkRuleIssuerNotFoundReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := fake.NewClientBuilder().WithScheme(testScheme(t, true)).
+				WithObjects(append(tc.issuer(), acceptedRule())...).WithInterceptorFuncs(unservedNetworks).
+				WithStatusSubresource(&iamv1alpha1.WorkloadIdentityNetworkRule{}).Build()
+			got := reconcileRule(t, cl)
+			ready := meta.FindStatusCondition(got.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition)
+			if ready.Status != metav1.ConditionFalse || ready.Reason != tc.reason || got.Status.NetworkUID != "uid-net" {
+				t.Fatalf("Ready %s %s, network uid %q; want False %s with uid-net kept", ready.Status, ready.Reason,
+					got.Status.NetworkUID, tc.reason)
+			}
+		})
+	}
+}
+
+// TestAnEditedRuleIsNotHeldWhileTheNetworkKindIsUnserved: a rule edited since it was accepted isn't in use, so its
+// network isn't held: it waits with NetworkNotFound, and nothing is accepted on a held network.
+func TestAnEditedRuleIsNotHeldWhileTheNetworkKindIsUnserved(t *testing.T) {
+	edited := acceptedRule()
+	edited.Generation = 2
+	cl := fake.NewClientBuilder().WithScheme(testScheme(t, true)).
+		WithObjects(readyIssuer(), edited).WithInterceptorFuncs(unservedNetworks).
+		WithStatusSubresource(&iamv1alpha1.WorkloadIdentityNetworkRule{}).Build()
+	got := reconcileRule(t, cl)
+	ready := meta.FindStatusCondition(got.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition)
+	if ready.Reason != iamv1alpha1.WorkloadIdentityNetworkRuleNetworkNotFoundReason || ready.ObservedGeneration != 2 {
+		t.Fatalf("Ready %+v; want False NetworkNotFound at generation 2", ready)
 	}
 }
 

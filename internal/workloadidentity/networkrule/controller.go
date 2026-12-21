@@ -72,14 +72,19 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (re
 		return reconcile.Result{}, err
 	}
 	c.issuerLag().observe(string(req.ClusterName), in.Issuers, c.clock())
-	if !networksServed && meta.IsStatusConditionTrue(rule.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition) {
-		// A project that stops serving the network kind may only be between versions of it. A rule in use keeps
-		// its status, so its sessions don't end; the pass is retried. One not in use waits below with
-		// NetworkNotFound.
-		return reconcile.Result{}, fmt.Errorf("the network kind is not served in this project; keeping rule %s in use as it is", rule.Name)
+	if !networksServed {
+		// A project that stops serving the network kind may only be between versions of it. Only the network side is
+		// held: each rule in use keeps the network it was accepted for, so its sessions don't end for that, while
+		// every other check (the rule's own spec, its issuer, the competition) is judged as usual, so disabling or
+		// deleting the issuer still ends them. A rule not in use waits with NetworkNotFound: nothing is newly
+		// accepted on a held network.
+		if currentReady(rule) != nil {
+			in.Networks = heldNetworks(in.Rules)
+		}
 	}
 	before := rule.Status.DeepCopy()
-	setStatus(rule, Evaluate(rule, in), c.clock())
+	res := Evaluate(rule, in)
+	setStatus(rule, res, c.clock())
 	if !equality.Semantic.DeepEqual(before, &rule.Status) {
 		if err := cl.Status().Update(ctx, rule); err != nil {
 			if errors.IsNotFound(err) {
@@ -91,7 +96,42 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (re
 		log.Info("network rule status updated", "cluster", req.ClusterName, "rule", rule.Name,
 			"ready", ready.Status, "reason", ready.Reason)
 	}
+	if !networksServed && res.Ready {
+		// Retried, so the rule is judged against the real network once its kind is served again.
+		return reconcile.Result{}, fmt.Errorf("the network kind is not served in this project; keeping rule %s in use on the network it was accepted for", rule.Name)
+	}
 	return reconcile.Result{RequeueAfter: recheckInterval}, nil
+}
+
+// heldNetworks stands in for the networks while their kind isn't served: for each rule in use (Ready at its current
+// generation) the network it names, with the uid it recorded. A network two such rules recorded with different uids
+// is left out, so neither keeps it.
+func heldNetworks(rules []iamv1alpha1.WorkloadIdentityNetworkRule) []Network {
+	uids := map[string]string{}
+	conflict := map[string]bool{}
+	for i := range rules {
+		r := &rules[i]
+		if r.DeletionTimestamp != nil || r.Status.NetworkUID == "" || currentReady(r) == nil {
+			continue
+		}
+		key := networkKey(r.Spec.NetworkRef)
+		if uid, ok := uids[key]; ok && uid != r.Status.NetworkUID {
+			conflict[key] = true
+		}
+		uids[key] = r.Status.NetworkUID
+	}
+	var held []Network
+	for i := range rules {
+		r := &rules[i]
+		key := networkKey(r.Spec.NetworkRef)
+		uid, ok := uids[key]
+		if !ok || conflict[key] {
+			continue
+		}
+		delete(uids, key)
+		held = append(held, Network{Namespace: r.Spec.NetworkRef.Namespace, Name: r.Spec.NetworkRef.Name, UID: uid})
+	}
+	return held
 }
 
 // readInputs lists what a project's rules depend on, and reports whether the project serves the network kind. One
