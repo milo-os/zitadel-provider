@@ -155,3 +155,22 @@ func TestReconcileWritesStatusWhenDomainsCannotBeListed(t *testing.T) {
 		t.Fatalf("DomainVerified = %+v; want it left True, as it was", d)
 	}
 }
+
+// An issuer deleted between its read and its status update is done, not an error: retrying it only logs a failure.
+func TestReconcileIgnoresAnIssuerDeletedBeforeItsStatusUpdate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	issuer := inlineIssuer(`{"keys":[` + edKey + `]}`)
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(issuer).WithStatusSubresource(issuer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "iam.miloapis.com", Resource: "workloadidentityissuers"}, obj.GetName())
+			},
+		}).Build()
+	c := &Controller{mgr: oneCluster{cl: cl}}
+	if _, err := c.Reconcile(context.Background(), mcreconcile.Request{Request: reconcile.Request{NamespacedName: client.ObjectKey{Name: issuer.Name}}}); err != nil {
+		t.Fatalf("Reconcile returned %v; want nil for an issuer deleted mid-reconcile", err)
+	}
+}

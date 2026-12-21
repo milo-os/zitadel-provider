@@ -67,6 +67,10 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 	}
 	if !equality.Semantic.DeepEqual(before, &issuer.Status) {
 		if err := cl.Status().Update(ctx, issuer); err != nil {
+			if errors.IsNotFound(err) {
+				// Deleted since it was read: nothing is left to describe, and its deletion is reconciled on its own.
+				return ctrl.Result{}, nil
+			}
 			return ctrl.Result{}, fmt.Errorf("failed to update the issuer's status: %w", err)
 		}
 		log.Info("issuer status updated", "cluster", req.ClusterName, "issuer", issuer.Name,
