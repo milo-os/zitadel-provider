@@ -13,7 +13,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/zitadel/oidc/v3 v3.52.0
 	github.com/zitadel/zitadel-go/v3 v3.30.1
-	go.miloapis.com/milo v0.43.1-0.20261221032743-344ce855a4bf
+	go.miloapis.com/milo v0.43.1-0.20261221165203-707c2f246804
 	go.uber.org/zap v1.28.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
