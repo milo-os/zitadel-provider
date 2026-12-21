@@ -47,6 +47,7 @@ rules:
   - serviceaccounts/status
   - users/status
   - workloadidentityissuers/status
+  - workloadidentitynetworkrules/status
   verbs:
   - get
   - patch
@@ -55,6 +56,7 @@ rules:
   - iam.miloapis.com
   resources:
   - workloadidentityissuers
+  - workloadidentitynetworkrules
   verbs:
   - get
   - list
@@ -71,6 +73,7 @@ rules:
   - networking.datumapis.com
   resources:
   - domains
+  - networks
   verbs:
   - get
   - list

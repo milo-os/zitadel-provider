@@ -126,6 +126,12 @@ type ControllerConfig struct {
 	// with a warning, and the other controllers run as before.
 	EnableWorkloadIdentityIssuers bool
 
+	// EnableWorkloadIdentityNetworkRules runs the WorkloadIdentityNetworkRule
+	// controller on the multicluster manager, which judges whose tokens may
+	// join which network. Defaults FALSE. Where the kind is not served it is
+	// skipped with a warning.
+	EnableWorkloadIdentityNetworkRules bool
+
 	// Zitadel connection details
 	Zitadel ZitadelConfig
 }
@@ -143,7 +149,8 @@ func NewControllerConfig() *ControllerConfig {
 		AbandonedAccountGCInterval: 6 * time.Hour,
 		AbandonedAccountGCDryRun:   true,
 
-		EnableWorkloadIdentityIssuers: false,
+		EnableWorkloadIdentityIssuers:      false,
+		EnableWorkloadIdentityNetworkRules: false,
 
 		LeaderElection: LeaderElectionConfig{
 			Enabled:         false,
