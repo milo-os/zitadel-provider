@@ -266,6 +266,46 @@ func TestLimitPerNetwork(t *testing.T) {
 	}
 }
 
+// TestAStaleReadyNeverDisplacesTheRuleInUse: rule a, the older, was in use, then disabled, and b took the pair. a is
+// enabled again before the controller wrote its Disabled status (a quick toggle, a conflict, a restart), so a still
+// carries Ready True from its first generation, from before b's. Only a Ready at the rule's current generation is in
+// use, so b keeps the pair and a waits.
+func TestAStaleReadyNeverDisplacesTheRuleInUse(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	iss := iamv1alpha1.WorkloadIdentityIssuer{ObjectMeta: metav1.ObjectMeta{Name: "sandboxes", UID: "uid-iss", Generation: 1}}
+	iss.Spec.OIDC = &iamv1alpha1.OIDCIssuer{IssuerURI: "https://auth.sandboxly.example/realms/sandboxes"}
+	iss.Status.ObservedGeneration = 1
+	iss.Status.Conditions = []metav1.Condition{{Type: iamv1alpha1.WorkloadIdentityIssuerReadyCondition, Status: metav1.ConditionTrue}}
+	rule := func(name string, created time.Time, generation, readyGeneration int64, readySince time.Time) iamv1alpha1.WorkloadIdentityNetworkRule {
+		r := iamv1alpha1.WorkloadIdentityNetworkRule{ObjectMeta: metav1.ObjectMeta{Name: name, Generation: generation,
+			CreationTimestamp: metav1.NewTime(created)}}
+		r.Spec.IssuerRef.Name = "sandboxes"
+		r.Spec.NetworkRef = iamv1alpha1.WorkloadIdentityNetworkReference{Namespace: "default", Name: "cust-0042"}
+		r.Spec.Subject.Claims = []iamv1alpha1.ClaimCondition{{Path: "/sub", Operator: iamv1alpha1.ClaimOperatorIn, Values: []string{name}}}
+		r.Status.IssuerUID, r.Status.NetworkUID, r.Status.IssuerObservedGeneration = "uid-iss", "uid-net", 1
+		r.Status.ObservedGeneration = readyGeneration
+		r.Status.Conditions = []metav1.Condition{{Type: iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition,
+			Status: metav1.ConditionTrue, ObservedGeneration: readyGeneration, LastTransitionTime: metav1.NewTime(readySince)}}
+		return r
+	}
+	in := Inputs{
+		Issuers:  []iamv1alpha1.WorkloadIdentityIssuer{iss},
+		Networks: []Network{{Namespace: "default", Name: "cust-0042", UID: "uid-net"}},
+		Rules: []iamv1alpha1.WorkloadIdentityNetworkRule{
+			rule("a", t0, 3, 1, t0.Add(time.Minute)),
+			rule("b", t0.Add(time.Hour), 1, 1, t0.Add(2*time.Hour)),
+		},
+	}
+	if got := Evaluate(&in.Rules[1], in); !got.Ready {
+		t.Fatalf("b, in use: %s %q; want it to keep the pair", got.Reason, got.Message)
+	}
+	got := Evaluate(&in.Rules[0], in)
+	if got.Ready || got.Reason != iamv1alpha1.WorkloadIdentityNetworkRuleIssuerJoinedByAnotherRuleReason ||
+		!strings.Contains(got.Message, `rule "b"`) {
+		t.Fatalf("a, with a stale Ready: %v %s %q; want IssuerJoinedByAnotherRule naming b", got.Ready, got.Reason, got.Message)
+	}
+}
+
 // The datumctl iam plugin's network-rule show reads these phrases from the messages to choose a next step: the rule in
 // use's name, the claims that pin a shared issuer's customer, an issuer's lag, a disabled issuer, a duplicate address,
 // and an issuer or network being deleted. Reword a message only with the

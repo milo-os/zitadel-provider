@@ -172,9 +172,7 @@ func judge(rule *iamv1alpha1.WorkloadIdentityNetworkRule, in Inputs) Result {
 	// The rule as accepted: Ready at its current generation, for this issuer. Only it may keep a lagging issuer; an
 	// edited rule waits for the issuer's status, so an edit is never paired with constraints this controller already
 	// knows the issuer has moved past. (An issuer edit not yet seen here looks like one made after the rule's.)
-	ready := meta.FindStatusCondition(rule.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition)
-	accepted := ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == rule.Generation &&
-		res.IssuerUID == string(iss.UID)
+	accepted := currentReady(rule) != nil && res.IssuerUID == string(iss.UID)
 	if ok, why := issuerUsable(iss, in.Issuers, accepted, res.IssuerObservedGeneration); !ok {
 		return notReady(res, iamv1alpha1.WorkloadIdentityNetworkRuleIssuerNotReadyReason, why)
 	}
@@ -310,10 +308,10 @@ func networkKey(ref iamv1alpha1.WorkloadIdentityNetworkReference) string {
 	return ref.Namespace + "/" + ref.Name
 }
 
-// precedes orders rules that compete for an issuer address and network, or for a network's limit. Rules in use (Ready)
-// come first, the longest in use first, so a rule created or re-enabled later never displaces one in use and ends its
-// sessions; then the rest, by creation, then by name. A rule edited while its issuer's status lags isn't in use while
-// it waits (judge), so an older rule waiting for the same pair can take it.
+// precedes orders rules that compete for an issuer address and network, or for a network's limit. Rules in use (Ready
+// at their current generation, inUse) come first, the longest in use first, so a rule created or re-enabled later
+// never displaces one in use and ends its sessions; then the rest, by creation, then by name. A rule edited since it
+// was judged isn't in use until it is judged again, so an older rule waiting for the same pair can take it.
 func precedes(a, b *iamv1alpha1.WorkloadIdentityNetworkRule) int {
 	inUseA, sinceA := inUse(a)
 	inUseB, sinceB := inUse(b)
@@ -330,13 +328,24 @@ func precedes(a, b *iamv1alpha1.WorkloadIdentityNetworkRule) int {
 	return older(a, b)
 }
 
-// inUse reports whether rule's Ready condition is True, and since when.
+// inUse reports whether rule is in use, and since when: its Ready condition True at its current generation, as
+// consumers count it. A Ready written for an earlier generation is stale (a rule disabled and enabled again before
+// the controller wrote Disabled, say), and never lets the rule displace one in use.
 func inUse(rule *iamv1alpha1.WorkloadIdentityNetworkRule) (bool, time.Time) {
-	ready := meta.FindStatusCondition(rule.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition)
-	if ready == nil || ready.Status != metav1.ConditionTrue {
+	ready := currentReady(rule)
+	if ready == nil {
 		return false, time.Time{}
 	}
 	return true, ready.LastTransitionTime.Time
+}
+
+// currentReady returns rule's Ready condition when it is True at the rule's current generation, and nil otherwise.
+func currentReady(rule *iamv1alpha1.WorkloadIdentityNetworkRule) *metav1.Condition {
+	ready := meta.FindStatusCondition(rule.Status.Conditions, iamv1alpha1.WorkloadIdentityNetworkRuleReadyCondition)
+	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != rule.Generation {
+		return nil
+	}
+	return ready
 }
 
 // older orders rules by creation, then by name.
