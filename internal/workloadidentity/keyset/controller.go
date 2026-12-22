@@ -96,7 +96,7 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 	before := issuer.Status.DeepCopy()
 	// A failure to list Domains leaves DomainVerified as it was, never flipping it, while the rest of status is still
 	// written: disabling an issuer or changing its keys must not wait on Domains. The error is returned once status
-	// is written, so the request is retried. DomainVerified is settled first, since it gates fetching.
+	// is written, so the request is retried.
 	verifiedHosts, listErr := verifiedDomainHosts(ctx, cl)
 	if listErr == nil {
 		SetDomainVerified(issuer, verifiedHosts)
