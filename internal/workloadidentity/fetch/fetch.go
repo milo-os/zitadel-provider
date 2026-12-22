@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,8 +232,17 @@ func (f *Fetcher) KeySet(ctx context.Context, jwksURI, etag string) (Result, err
 	return r, nil
 }
 
-// numericHost matches a URL whose host is written as IPv4 digits and dots, as the API's rule does.
-var numericHost = regexp.MustCompile(`^https://[0-9.]+([:/?].*)?$`)
+// endsInNumber reports whether host's last label is a number, decimal or hexadecimal. URL parsers then read the whole
+// host as an IPv4 address (0x7f.0.0.1, 127.1, 2130706433 and 192.0.2.1 alike), so it names an address, not a DNS name:
+// no top-level domain is numeric.
+func endsInNumber(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	last := host[strings.LastIndex(host, ".")+1:]
+	if hex, ok := strings.CutPrefix(last, "0x"); ok {
+		return strings.Trim(hex, "0123456789abcdef") == ""
+	}
+	return last != "" && strings.Trim(last, "0123456789") == ""
+}
 
 // CheckURL applies the API's rules for issuerUri (query false) and explicitUrl (query true) to a URL the fetcher is
 // given or reads from a document: it starts with https:// in lower case, has a DNS hostname rather than an IP
@@ -258,7 +266,7 @@ func checkURL(raw string, query bool, maxLength int) error {
 		return fmt.Errorf("%w: %.128q", ErrURL, raw)
 	case strings.ContainsAny(raw, "#@") || u.User != nil:
 		return fmt.Errorf("%w: %.128q has user information or a fragment", ErrURL, raw)
-	case strings.HasPrefix(raw, "https://[") || numericHost.MatchString(raw):
+	case strings.HasPrefix(raw, "https://[") || endsInNumber(u.Hostname()):
 		return fmt.Errorf("%w: %.128q names an IP address", ErrURL, raw)
 	case u.Port() != "" && u.Port() != "443":
 		return fmt.Errorf("%w: %.128q uses port %.8s", ErrURL, raw, u.Port())

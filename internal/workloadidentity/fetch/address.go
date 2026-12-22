@@ -1,5 +1,9 @@
 // Package fetch retrieves issuer metadata and key sets over HTTPS. By default it rejects non-public and special-purpose
 // destination addresses.
+//
+// An issuer must be reachable on a native address. NAT64's prefixes (64:ff9b::/96 and 64:ff9b:1::/48) are refused, so
+// behind DNS64 a host with only an IPv4 address is refused too: judging the IPv4 address embedded in such an answer
+// would be a later choice.
 package fetch
 
 import "net/netip"
