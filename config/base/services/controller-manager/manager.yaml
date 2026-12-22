@@ -88,6 +88,8 @@ spec:
           - --server-config=$(ZITADEL_CONTROLLER_MANAGER_CONFIG_PATH)
           # Configure which kubeconfig to use for the core control plane.
           - --core-control-plane-kubeconfig=$(CORE_CONTROL_PLANE_KUBECONFIG_PATH)
+          # Workload identity configuration
+          - --enable-workload-identity-issuers=$(ENABLE_WORKLOAD_IDENTITY_ISSUERS)
         image: ghcr.io/milo-os/zitadel-provider:latest
         name: controller-manager
         env:
@@ -140,6 +142,9 @@ spec:
         # Defaults to using the in-cluster kubeconfig.
         - name: CORE_CONTROL_PLANE_KUBECONFIG_PATH
           value: ""
+        # Workload identity environment variables
+        - name: ENABLE_WORKLOAD_IDENTITY_ISSUERS
+          value: "false"
         ports:
         - containerPort: 8081
           name: health
