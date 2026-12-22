@@ -59,6 +59,7 @@ import (
 
 	"go.miloapis.com/auth-provider-zitadel/internal/controller"
 	"go.miloapis.com/auth-provider-zitadel/internal/workloadidentity/keyset"
+	"go.miloapis.com/auth-provider-zitadel/internal/workloadidentity/networkrule"
 	zitadelHtppClient "go.miloapis.com/auth-provider-zitadel/internal/zitadel"
 	pkgzitadel "go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
 	iammiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
@@ -133,6 +134,8 @@ and manages the auth provider lifecycle.`,
 		"Report which abandoned accounts would be collected without deleting them. Defaults TRUE because this deletes user accounts.")
 	cmd.Flags().BoolVar(&cfg.EnableWorkloadIdentityIssuers, "enable-workload-identity-issuers", cfg.EnableWorkloadIdentityIssuers,
 		"Run the WorkloadIdentityIssuer controllers in project control planes. Where the WorkloadIdentityIssuer kind is not served, they are skipped with a warning.")
+	cmd.Flags().BoolVar(&cfg.EnableWorkloadIdentityNetworkRules, "enable-workload-identity-network-rules", cfg.EnableWorkloadIdentityNetworkRules,
+		"Run the WorkloadIdentityNetworkRule controller in project control planes. Where the WorkloadIdentityNetworkRule kind is not served, it is skipped with a warning.")
 
 	// Leader election flags
 	cmd.Flags().BoolVar(&cfg.LeaderElection.Enabled, "leader-elect", cfg.LeaderElection.Enabled, "Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.")
@@ -432,6 +435,12 @@ func runController(cfg *config.ControllerConfig, globalConfig *config.GlobalConf
 		os.Exit(1)
 	}
 	setupLog.Info("WorkloadIdentityIssuer controllers", "enabled", workloadIdentityIssuers)
+	networkRules, err := setupWorkloadIdentityNetworkRuleController(cfg.EnableWorkloadIdentityNetworkRules, mgr, servedKinds)
+	if err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "WorkloadIdentityNetworkRule")
+		os.Exit(1)
+	}
+	setupLog.Info("WorkloadIdentityNetworkRule controller", "enabled", networkRules)
 
 	// Setup ProjectController on core control plane manager
 	if err = (&controller.ProjectController{
@@ -716,6 +725,29 @@ func setupWorkloadIdentityIssuerControllers(enabled bool, mgr mcmanager.Manager,
 		return false, nil
 	}
 	if err := (&keyset.Controller{}).SetupWithManager(mgr); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// setupWorkloadIdentityNetworkRuleController registers the WorkloadIdentityNetworkRule controller on the multicluster
+// manager when enabled is true and servedKinds maps the kind, and reports whether it did. As for the issuer
+// controllers, a kind that is not served leaves it out with a warning, so the manager can still engage every cluster.
+// The check runs once, at startup.
+func setupWorkloadIdentityNetworkRuleController(enabled bool, mgr mcmanager.Manager, servedKinds meta.RESTMapper) (bool, error) {
+	if !enabled {
+		return false, nil
+	}
+	kind := iammiloapiscomv1alpha1.SchemeGroupVersion.WithKind("WorkloadIdentityNetworkRule")
+	if _, err := servedKinds.RESTMapping(kind.GroupKind(), kind.Version); err != nil {
+		if !meta.IsNoMatchError(err) {
+			return false, fmt.Errorf("unable to check that %s is served: %w", kind.Kind, err)
+		}
+		setupLog.Info("WARNING: the WorkloadIdentityNetworkRule controller is enabled, but the kind is not served, so it does not run; restart once it is installed",
+			"error", err.Error())
+		return false, nil
+	}
+	if err := (&networkrule.Controller{}).SetupWithManager(mgr); err != nil {
 		return false, err
 	}
 	return true, nil
