@@ -78,13 +78,14 @@ func TestHostLimitEvictsIdleHosts(t *testing.T) {
 }
 
 // Through the cache: issuers on many paths of one host, all due at once, are fetched only as fast as the host's
-// limit allows; the rest wait with nothing known yet, never failing, and another host is unaffected.
+// limit allows; the rest wait with nothing known yet, never failing, and another host is unaffected. Each issuer is
+// in a project of its own, so no project's share is what holds it.
 func TestCacheHoldsOneHostToItsLimit(t *testing.T) {
 	f := newFakeFetcher()
 	c, now := testCache(f, hostBurst+10)
 	busy := 0
 	for i := range hostBurst + 5 {
-		o := c.Obtain(context.Background(), "project", Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)})
+		o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)})
 		switch {
 		case o.Busy:
 			busy++
@@ -103,20 +104,20 @@ func TestCacheHoldsOneHostToItsLimit(t *testing.T) {
 	}
 	*now = now.Add(5 * hostRefill)
 	for i := hostBurst; i < hostBurst+5; i++ {
-		if o := c.Obtain(context.Background(), "project", Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)}); o.Busy {
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)}); o.Busy {
 			t.Fatalf("issuer %d still held once the bucket refilled", i)
 		}
 	}
 }
 
 // Discovery documents count against the issuer's host too: many issuers on paths of one identity provider's host are
-// discovered only as fast as that host's limit allows.
+// discovered only as fast as that host's limit allows. Each issuer is in a project of its own, as above.
 func TestCacheHoldsDiscoveryToTheIssuersHost(t *testing.T) {
 	f := newFakeFetcher()
 	c, _ := testCache(f, hostBurst+10)
 	busy := 0
 	for i := range hostBurst + 5 {
-		if o := c.Obtain(context.Background(), "project", Source{IssuerURI: fmt.Sprintf("https://idp.example.com/tenant-%d", i)}); o.Busy {
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{IssuerURI: fmt.Sprintf("https://idp.example.com/tenant-%d", i)}); o.Busy {
 			busy++
 		}
 	}
@@ -202,5 +203,94 @@ func TestCacheSurvivesAPanicInAFetch(t *testing.T) {
 	}
 	if o := c.Obtain(context.Background(), "project", Source{ExplicitURL: "https://good.example.com/keys"}); o.Busy || o.Err != nil {
 		t.Fatalf("the next fetch, with the only slot: %+v", o)
+	}
+}
+
+// starvedFor runs span on the test clock. Each second, each of greedy projects names a new URL, made from
+// variant, on the host of jwksURL, and project "good" reads jwksURL as its issuer's reconciles would: when the cache
+// said to look again, and at least every recheckInterval. It returns the longest good went without a successful fetch.
+func starvedFor(variant string, greedy int, span time.Duration) time.Duration {
+	c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
+	good := Source{ExplicitURL: jwksURL}
+	begin, n := *now, 0
+	due, last, worst := *now, *now, time.Duration(0)
+	for now.Sub(begin) < span {
+		for p := range greedy {
+			n++
+			c.Obtain(context.Background(), fmt.Sprintf("greedy-%d", p), Source{ExplicitURL: fmt.Sprintf(variant, n)})
+		}
+		if !now.Before(due) {
+			o := c.Obtain(context.Background(), "good", good)
+			if o.FetchedAt.After(last) {
+				last = o.FetchedAt
+			}
+			due = now.Add(min(recheckInterval, o.Next))
+		}
+		worst = max(worst, now.Sub(last))
+		*now = now.Add(time.Second)
+	}
+	return worst
+}
+
+// One project naming a new URL on a host every second, by query or by path, takes only its own share of the host's
+// fetches, so another project's issuer there is still refreshed about on schedule.
+func TestCacheKeepsOneProjectFromStarvingAnother(t *testing.T) {
+	for name, variant := range map[string]string{
+		"queries": "https://keys.example.com/jwks?n=%d",
+		"paths":   "https://keys.example.com/n/%d/jwks",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if gap := starvedFor(variant, 1, 35*time.Minute); gap > 2*defaultFreshness {
+				t.Fatalf("the other project went %s without a refresh; want at most %s", gap, 2*defaultFreshness)
+			}
+		})
+	}
+}
+
+// A project takes at most its share of a host: past its burst its fetches wait, while another project's fetches from
+// the same host still run.
+func TestCacheGivesEachProjectAShareOfAHost(t *testing.T) {
+	c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
+	held := 0
+	for i := range shareBurst + 3 {
+		o := c.Obtain(context.Background(), "greedy", Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/%d/jwks", i)})
+		switch {
+		case o.Busy && o.Next != shareRefill:
+			t.Fatalf("a fetch past the share asks to look again after %s; want %s", o.Next, shareRefill)
+		case o.Busy:
+			held++
+		case o.Err != nil:
+			t.Fatalf("issuer %d failed: %v", i, o.Err)
+		}
+	}
+	if held != 3 {
+		t.Fatalf("%d of the project's issuers held; want the 3 past its share's burst of %d", held, shareBurst)
+	}
+	if o := c.Obtain(context.Background(), "other", Source{ExplicitURL: jwksURL}); o.Busy || o.Err != nil {
+		t.Fatalf("another project on the same host: %+v", o)
+	}
+	*now = now.Add(shareRefill)
+	if o := c.Obtain(context.Background(), "greedy", Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/%d/jwks", shareBurst)}); o.Busy {
+		t.Fatal("a held issuer still held once its project's share refilled")
+	}
+}
+
+// A project's share isn't spent while the host limit holds its fetches back: asking again and again while the host is
+// spent costs it nothing, so it fetches as soon as the host has room.
+func TestCacheKeepsAProjectsShareWhileTheHostIsSpent(t *testing.T) {
+	c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
+	for i := range hostBurst {
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/%d/jwks", i)}); o.Busy {
+			t.Fatalf("issuer %d held within the host's burst", i)
+		}
+	}
+	for range 2 * shareBurst {
+		if o := c.Obtain(context.Background(), "waiting", Source{ExplicitURL: jwksURL}); !o.Busy {
+			t.Fatal("a fetch from a spent host ran")
+		}
+	}
+	*now = now.Add(hostRefill)
+	if o := c.Obtain(context.Background(), "waiting", Source{ExplicitURL: jwksURL}); o.Busy || o.Err != nil {
+		t.Fatalf("once the host had room, the waiting project was still held: %+v", o)
 	}
 }

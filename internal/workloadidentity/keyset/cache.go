@@ -84,8 +84,9 @@ type Cache struct {
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
 	slots  chan struct{}
-	// hosts bounds the fetches to each URL host, across every project.
-	hosts hostLimits
+	// hosts bounds the fetches to each URL host, across every project; shares bounds each project's fetches to each.
+	hosts  hostLimits
+	shares hostLimits
 	// projects counts each project's fetches in flight; projectMu guards it.
 	projectMu sync.Mutex
 	projects  map[string]int
@@ -107,6 +108,7 @@ func NewCache(f fetcher, slots int) *Cache {
 		slots:    make(chan struct{}, slots),
 		entries:  map[string]*entry{},
 		projects: map[string]int{},
+		shares:   hostLimits{inFlight: projectSlots, burst: shareBurst, refill: shareRefill},
 	}
 }
 
@@ -207,6 +209,7 @@ func (c *Cache) evict(now time.Time) {
 	}
 	c.evictedAt = now
 	c.hosts.evict(now)
+	c.shares.evict(now)
 	type idle struct {
 		key    string
 		usedAt time.Time
@@ -254,8 +257,8 @@ func (c *Cache) projectDone(project string) {
 	}
 }
 
-// refresh fetches e's URL when it is due, a slot is free and its host is within the per-host limit, and returns e's
-// state. A value already held is kept across failures and 304s.
+// refresh fetches e's URL when it is due, a slot is free and its host is within both the project's share and the
+// per-host limit, and returns e's state. A value already held is kept across failures and 304s.
 func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, now time.Time,
 	get func(ctx context.Context, etag string) (string, fetch.Result, error)) state {
 	e.mu.Lock()
@@ -291,7 +294,14 @@ func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, now
 		<-c.slots
 		return waiting(busyRetry)
 	}
+	share := project + "\x00" + host
+	if ok, wait := c.shares.take(share, now); !ok {
+		<-c.slots
+		c.projectDone(project)
+		return waiting(wait)
+	}
 	if ok, wait := c.hosts.take(host, now); !ok {
+		c.shares.giveBack(share)
 		<-c.slots
 		c.projectDone(project)
 		return waiting(wait)
@@ -301,11 +311,12 @@ func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, now
 	e.mu.Unlock()
 
 	value, r, err := func() (value string, r fetch.Result, err error) {
-		// The slot and the host's share come back however the fetch ends: a panic reading a customer's document
+		// The slot and the in-flight counts come back however the fetch ends: a panic reading a customer's document
 		// becomes that URL's failure, rather than a slot lost for good and a URL never fetched again.
 		defer func() {
 			<-c.slots
 			c.hosts.done(host)
+			c.shares.done(share)
 			c.projectDone(project)
 			if p := recover(); p != nil {
 				err = fmt.Errorf("reading the response failed: %v", p)

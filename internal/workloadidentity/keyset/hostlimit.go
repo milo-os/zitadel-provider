@@ -21,12 +21,36 @@ const (
 	hostIdle = 10 * time.Minute
 )
 
+// A project's share of a host: each project also has a smaller budget of its own on each host, so one project naming
+// many URLs there, or editing its issuers to name new ones, can't spend the host's budget and leave other projects'
+// issuers on that host unrefreshed. Many projects together can still spend it.
+const (
+	// shareBurst is how many fetches one project may take from one host in a burst, and shareRefill how often one
+	// more is allowed.
+	shareBurst  = 5
+	shareRefill = 10 * time.Second
+)
+
 // hostLimits keeps each host's fetches in flight and its token bucket. It is safe for concurrent use. It is keyed on
 // the URL's host name, not on the addresses it resolves to: keying on an address would throttle unrelated issuers
 // behind one shared CDN. So many host names aimed at one address each get a budget; the global slots bound that.
+// The zero value applies the host limit; a project's share sets inFlight, burst and refill, and is keyed on the
+// project and the host.
 type hostLimits struct {
+	inFlight int
+	burst    float64
+	refill   time.Duration
+
 	mu    sync.Mutex
 	hosts map[string]*hostBudget
+}
+
+// limits returns l's limits: its own when it sets a burst, otherwise the host limit.
+func (l *hostLimits) limits() (inFlight int, burst float64, refill time.Duration) {
+	if l.burst > 0 {
+		return l.inFlight, l.burst, l.refill
+	}
+	return hostInFlight, hostBurst, hostRefill
 }
 
 type hostBudget struct {
@@ -51,21 +75,22 @@ func hostOf(rawURL string) string {
 func (l *hostLimits) take(host string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	inFlight, burst, refill := l.limits()
 	if l.hosts == nil {
 		l.hosts = map[string]*hostBudget{}
 	}
 	b, ok := l.hosts[host]
 	if !ok {
-		b = &hostBudget{tokens: hostBurst, refilledAt: now}
+		b = &hostBudget{tokens: burst, refilledAt: now}
 		l.hosts[host] = b
 	}
-	b.refill(now)
-	if b.inFlight >= hostInFlight {
+	b.refill(now, burst, refill)
+	if b.inFlight >= inFlight {
 		return false, busyRetry
 	}
 	if b.tokens < 1 {
 		// Never sooner than busyRetry: a nearly refilled bucket mustn't have every waiting issuer look again at once.
-		return false, max(busyRetry, time.Duration((1-b.tokens)*float64(hostRefill)))
+		return false, max(busyRetry, time.Duration((1-b.tokens)*float64(refill)))
 	}
 	b.tokens--
 	b.inFlight++
@@ -82,23 +107,36 @@ func (l *hostLimits) done(host string) {
 	}
 }
 
+// giveBack undoes a take whose fetch never started, token included, so a project's share isn't spent on a fetch the
+// host limit then held back.
+func (l *hostLimits) giveBack(host string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, burst, _ := l.limits()
+	if b, ok := l.hosts[host]; ok && b.inFlight > 0 {
+		b.inFlight--
+		b.tokens = min(burst, b.tokens+1)
+	}
+}
+
 // evict drops hosts idle for hostIdle with a full bucket and nothing in flight.
 func (l *hostLimits) evict(now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	_, burst, refill := l.limits()
 	for host, b := range l.hosts {
-		b.refill(now)
-		if b.inFlight == 0 && b.tokens >= hostBurst && now.Sub(b.usedAt) >= hostIdle {
+		b.refill(now, burst, refill)
+		if b.inFlight == 0 && b.tokens >= burst && now.Sub(b.usedAt) >= hostIdle {
 			delete(l.hosts, host)
 		}
 	}
 }
 
-// refill adds the tokens earned since refilledAt, up to hostBurst.
-func (b *hostBudget) refill(now time.Time) {
+// refill adds the tokens earned since refilledAt, one each refill, up to burst.
+func (b *hostBudget) refill(now time.Time, burst float64, refill time.Duration) {
 	if !now.After(b.refilledAt) {
 		return
 	}
-	b.tokens = min(hostBurst, b.tokens+float64(now.Sub(b.refilledAt))/float64(hostRefill))
+	b.tokens = min(burst, b.tokens+float64(now.Sub(b.refilledAt))/float64(refill))
 	b.refilledAt = now
 }
