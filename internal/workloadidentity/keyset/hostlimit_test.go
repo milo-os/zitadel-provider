@@ -79,13 +79,14 @@ func TestHostLimitEvictsIdleHosts(t *testing.T) {
 
 // Through the cache: issuers on many paths of one host, all due at once, are fetched only as fast as the host's
 // limit allows; the rest wait with nothing known yet, never failing, and another host is unaffected. Each issuer is
-// in a project of its own, so no project's share is what holds it.
+// in a project of its own and already has keys, so neither a project's share nor the reserve is what holds it.
 func TestCacheHoldsOneHostToItsLimit(t *testing.T) {
 	f := newFakeFetcher()
 	c, now := testCache(f, hostBurst+10)
 	busy := 0
 	for i := range hostBurst + 5 {
-		o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)})
+		u := fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)
+		o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: u, HeldJWKSURI: u})
 		switch {
 		case o.Busy:
 			busy++
@@ -104,20 +105,21 @@ func TestCacheHoldsOneHostToItsLimit(t *testing.T) {
 	}
 	*now = now.Add(5 * hostRefill)
 	for i := hostBurst; i < hostBurst+5; i++ {
-		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)}); o.Busy {
+		u := fmt.Sprintf("https://keys.example.com/cluster-%d/jwks", i)
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: u, HeldJWKSURI: u}); o.Busy {
 			t.Fatalf("issuer %d still held once the bucket refilled", i)
 		}
 	}
 }
 
 // Discovery documents count against the issuer's host too: many issuers on paths of one identity provider's host are
-// discovered only as fast as that host's limit allows. Each issuer is in a project of its own, as above.
+// discovered only as fast as that host's limit allows. Each issuer is in a project of its own with keys, as above.
 func TestCacheHoldsDiscoveryToTheIssuersHost(t *testing.T) {
 	f := newFakeFetcher()
 	c, _ := testCache(f, hostBurst+10)
 	busy := 0
 	for i := range hostBurst + 5 {
-		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{IssuerURI: fmt.Sprintf("https://idp.example.com/tenant-%d", i)}); o.Busy {
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{IssuerURI: fmt.Sprintf("https://idp.example.com/tenant-%d", i), HeldJWKSURI: jwksURL}); o.Busy {
 			busy++
 		}
 	}
@@ -206,11 +208,11 @@ func TestCacheSurvivesAPanicInAFetch(t *testing.T) {
 	}
 }
 
-// starvedFor runs span on the test clock. Each second, each of greedy projects names a new URL, made from
-// variant, on the host of jwksURL, and project "good" reads jwksURL as its issuer's reconciles would: when the cache
-// said to look again, and at least every recheckInterval. It returns the longest good went without a successful fetch.
-func starvedFor(variant string, greedy int, span time.Duration) time.Duration {
-	c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
+// starvedFor runs span on c's test clock. Each second, each of greedy projects names a new URL, made from variant, on
+// the host of jwksURL, before project "good" reads jwksURL as its issuer's reconciles would: when the cache said to
+// look again, and at least every recheckInterval, its status holding keys from jwksURL once it has them. It returns
+// the longest good went without a successful fetch.
+func starvedFor(c *Cache, now *time.Time, variant string, greedy int, span time.Duration) time.Duration {
 	good := Source{ExplicitURL: jwksURL}
 	begin, n := *now, 0
 	due, last, worst := *now, *now, time.Duration(0)
@@ -223,6 +225,9 @@ func starvedFor(variant string, greedy int, span time.Duration) time.Duration {
 			o := c.Obtain(context.Background(), "good", good)
 			if o.FetchedAt.After(last) {
 				last = o.FetchedAt
+			}
+			if !o.FetchedAt.IsZero() {
+				good.HeldJWKSURI = jwksURL
 			}
 			due = now.Add(min(recheckInterval, o.Next))
 		}
@@ -240,7 +245,8 @@ func TestCacheKeepsOneProjectFromStarvingAnother(t *testing.T) {
 		"paths":   "https://keys.example.com/n/%d/jwks",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if gap := starvedFor(variant, 1, 35*time.Minute); gap > 2*defaultFreshness {
+			c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
+			if gap := starvedFor(c, now, variant, 1, 35*time.Minute); gap > 2*defaultFreshness {
 				t.Fatalf("the other project went %s without a refresh; want at most %s", gap, 2*defaultFreshness)
 			}
 		})
@@ -280,17 +286,139 @@ func TestCacheGivesEachProjectAShareOfAHost(t *testing.T) {
 func TestCacheKeepsAProjectsShareWhileTheHostIsSpent(t *testing.T) {
 	c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
 	for i := range hostBurst {
-		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/%d/jwks", i)}); o.Busy {
+		u := fmt.Sprintf("https://keys.example.com/%d/jwks", i)
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: u, HeldJWKSURI: u}); o.Busy {
 			t.Fatalf("issuer %d held within the host's burst", i)
 		}
 	}
+	waiting := Source{ExplicitURL: jwksURL, HeldJWKSURI: jwksURL}
 	for range 2 * shareBurst {
-		if o := c.Obtain(context.Background(), "waiting", Source{ExplicitURL: jwksURL}); !o.Busy {
+		if o := c.Obtain(context.Background(), "waiting", waiting); !o.Busy {
 			t.Fatal("a fetch from a spent host ran")
 		}
 	}
 	*now = now.Add(hostRefill)
-	if o := c.Obtain(context.Background(), "waiting", Source{ExplicitURL: jwksURL}); o.Busy || o.Err != nil {
+	if o := c.Obtain(context.Background(), "waiting", waiting); o.Busy || o.Err != nil {
 		t.Fatalf("once the host had room, the waiting project was still held: %+v", o)
+	}
+}
+
+// A take that must leave spare tokens stops while that many remain, and a take that needn't can still use them.
+func TestHostLimitTakeSparingLeavesTheReserve(t *testing.T) {
+	var l hostLimits
+	for i := range hostBurst - reserveHostTokens {
+		if ok, _ := l.takeSparing("idp.example.com", start, reserveHostTokens); !ok {
+			t.Fatalf("fetch %d refused with more than the reserve left", i+1)
+		}
+		l.done("idp.example.com")
+	}
+	if ok, wait := l.takeSparing("idp.example.com", start, reserveHostTokens); ok || wait != max(busyRetry, hostRefill) {
+		t.Fatalf("at the reserve: %v, wait %s; want refused until one more token", ok, wait)
+	}
+	for range reserveHostTokens {
+		if ok, _ := l.take("idp.example.com", start); !ok {
+			t.Fatal("a fetch that may use the reserve was refused it")
+		}
+		l.done("idp.example.com")
+	}
+}
+
+// A take that must leave the reserve also leaves one of the host's fetches in flight, for a take that needn't.
+func TestHostLimitTakeSparingLeavesAFetchInFlight(t *testing.T) {
+	var l hostLimits
+	for range hostInFlight - 1 {
+		if ok, _ := l.takeSparing("idp.example.com", start, reserveHostTokens); !ok {
+			t.Fatal("a fetch refused with more than one place in flight left")
+		}
+	}
+	if ok, wait := l.takeSparing("idp.example.com", start, reserveHostTokens); ok || wait != busyRetry {
+		t.Fatalf("at the last place in flight: %v, wait %s; want refused, wait %s", ok, wait, busyRetry)
+	}
+	if ok, _ := l.take("idp.example.com", start); !ok {
+		t.Fatal("a fetch that may use the reserve was refused the last place in flight")
+	}
+}
+
+// Many projects naming new URLs on a host, each within its share but together past the host's refill, can't hold back
+// the refresh of an issuer that already has keys, even once the cache has dropped that issuer's entry: whether it has
+// keys comes from its status, not from the cache.
+func TestCacheKeepsRefreshesWhileManyProjectsAsk(t *testing.T) {
+	c, now := testCache(newFakeFetcher(), DefaultFetchSlots)
+	c.maxEntries = 64
+	if gap := starvedFor(c, now, "https://keys.example.com/jwks?n=%d", 10, 35*time.Minute); gap > 2*defaultFreshness {
+		t.Fatalf("an issuer with keys went %s without a refresh; want at most %s", gap, 2*defaultFreshness)
+	}
+}
+
+// Projects with slow servers can take every slot outside the reserve, but an issuer that already has keys still gets
+// one, and a new issuer doesn't.
+func TestCacheKeepsSlotsForIssuersWithKeys(t *testing.T) {
+	f := newFakeFetcher()
+	outside := DefaultFetchSlots - reserveSlots
+	f.gate, f.started = make(chan struct{}), make(chan struct{}, outside+1)
+	c, _ := testCache(f, DefaultFetchSlots)
+	done := make(chan Outcome, outside+2)
+	for i := range outside {
+		go func() {
+			done <- c.Obtain(context.Background(), fmt.Sprintf("slow-%d", i/2), Source{ExplicitURL: fmt.Sprintf("https://slow%d.example.com/keys", i)})
+		}()
+	}
+	for range outside {
+		select {
+		case <-f.started:
+		case <-time.After(5 * time.Second):
+			close(f.gate)
+			t.Fatal("a fetch never started")
+		}
+	}
+	go func() {
+		done <- c.Obtain(context.Background(), "new", Source{ExplicitURL: "https://new.example.com/keys"})
+	}()
+	select {
+	case o := <-done:
+		if !o.Busy {
+			close(f.gate)
+			t.Fatalf("a new issuer's fetch past the slots outside the reserve: %+v, want Busy", o)
+		}
+	case <-f.started:
+		close(f.gate)
+		t.Fatal("a new issuer's fetch took a reserved slot")
+	case <-time.After(5 * time.Second):
+		close(f.gate)
+		t.Fatal("a new issuer's fetch waited")
+	}
+	go func() {
+		done <- c.Obtain(context.Background(), "refresh", Source{ExplicitURL: jwksURL, HeldJWKSURI: jwksURL})
+	}()
+	select {
+	case <-f.started:
+	case <-time.After(5 * time.Second):
+		close(f.gate)
+		t.Fatal("an issuer with keys was refused a reserved slot")
+	}
+	close(f.gate)
+	for range outside + 1 {
+		<-done
+	}
+}
+
+// A new issuer's fetch leaves the reserve of its host's tokens. An issuer with keys from a URL may use the reserve to
+// refresh it, but not to fetch a key set URL its discovery document now names instead.
+func TestCacheKeepsHostTokensForIssuersWithKeys(t *testing.T) {
+	c, _ := testCache(newFakeFetcher(), hostBurst+10)
+	for i := range hostBurst - reserveHostTokens {
+		if o := c.Obtain(context.Background(), fmt.Sprintf("project-%d", i), Source{ExplicitURL: fmt.Sprintf("https://keys.example.com/%d/jwks", i)}); o.Busy {
+			t.Fatalf("issuer %d held with more than the reserve left", i)
+		}
+	}
+	if o := c.Obtain(context.Background(), "new", Source{ExplicitURL: "https://keys.example.com/new/jwks"}); !o.Busy {
+		t.Fatalf("a new issuer's fetch took the reserve: %+v", o)
+	}
+	moved := Source{IssuerURI: "https://idp.example.com", HeldJWKSURI: "https://keys.example.com/old/jwks"}
+	if o := c.Obtain(context.Background(), "moved", moved); !o.Busy {
+		t.Fatalf("a key set URL the issuer's keys didn't come from took the reserve: %+v", o)
+	}
+	if o := c.Obtain(context.Background(), "refresh", Source{ExplicitURL: jwksURL, HeldJWKSURI: jwksURL}); o.Busy || o.Err != nil {
+		t.Fatalf("an issuer with keys from its URL was refused the reserve: %+v", o)
 	}
 }

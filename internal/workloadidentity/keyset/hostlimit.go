@@ -73,9 +73,18 @@ func hostOf(rawURL string) string {
 
 // take reserves one fetch to host at now, or says how long to wait before asking again.
 func (l *hostLimits) take(host string, now time.Time) (bool, time.Duration) {
+	return l.takeSparing(host, now, 0)
+}
+
+// takeSparing is take, but succeeds only while at least spare tokens would be left after it, and, when spare is set,
+// one of the host's fetches in flight: slow fetches outside the reserve can't take every place a refresh needs.
+func (l *hostLimits) takeSparing(host string, now time.Time, spare float64) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	inFlight, burst, refill := l.limits()
+	if spare > 0 {
+		inFlight--
+	}
 	if l.hosts == nil {
 		l.hosts = map[string]*hostBudget{}
 	}
@@ -88,9 +97,9 @@ func (l *hostLimits) take(host string, now time.Time) (bool, time.Duration) {
 	if b.inFlight >= inFlight {
 		return false, busyRetry
 	}
-	if b.tokens < 1 {
+	if b.tokens < 1+spare {
 		// Never sooner than busyRetry: a nearly refilled bucket mustn't have every waiting issuer look again at once.
-		return false, max(busyRetry, time.Duration((1-b.tokens)*float64(refill)))
+		return false, max(busyRetry, time.Duration((1+spare-b.tokens)*float64(refill)))
 	}
 	b.tokens--
 	b.inFlight++

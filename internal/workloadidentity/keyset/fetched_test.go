@@ -639,3 +639,44 @@ func TestAnEditToSomethingElseKeepsFetchedKeys(t *testing.T) {
 		}
 	}
 }
+
+// An issuer counts as having keys, for the cache's reserve, only while its status holds usable keys fetched from the
+// source its spec names now; the key set's URL comes back, so only that URL's fetch uses the reserve.
+func TestHeldJWKSURI(t *testing.T) {
+	type edit = func(*iamv1alpha1.WorkloadIdentityIssuer)
+	withKeys := func(i *iamv1alpha1.WorkloadIdentityIssuer) {
+		i.Status.JWKSURI, i.Status.KeySetSource, i.Status.KeySet = jwksURL, i.Spec.OIDC.JWKS.Source, `{"keys":[`+edKey+`]}`
+	}
+	explicit := func(u string) edit {
+		return func(i *iamv1alpha1.WorkloadIdentityIssuer) {
+			i.Spec.OIDC.JWKS = iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceExplicitURL, ExplicitURL: u}
+		}
+	}
+	cases := []struct {
+		name  string
+		edits []edit
+		want  string
+	}{
+		{"discovery, with keys from it", []edit{withKeys}, jwksURL},
+		{"an explicit URL, with keys from it", []edit{explicit(jwksURL), withKeys}, jwksURL},
+		{"an explicit URL edited to another", []edit{explicit(jwksURL), withKeys, explicit("https://keys.example.com/other")}, ""},
+		{"discovery edited to an explicit URL", []edit{withKeys, explicit(jwksURL)}, ""},
+		{"no keys yet", nil, ""},
+		{"no usable keys", []edit{withKeys, func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Status.KeySet = emptyKeySet }}, ""},
+		{"an inline key set", []edit{func(i *iamv1alpha1.WorkloadIdentityIssuer) {
+			i.Spec.OIDC.JWKS = iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceInline, Inline: `{"keys":[` + edKey + `]}`}
+			i.Status.KeySet = `{"keys":[` + edKey + `]}`
+		}}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i := fetchedIssuer()
+			for _, e := range tc.edits {
+				e(i)
+			}
+			if got := heldJWKSURI(i); got != tc.want {
+				t.Fatalf("heldJWKSURI = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
