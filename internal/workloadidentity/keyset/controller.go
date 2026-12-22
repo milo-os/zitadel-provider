@@ -105,6 +105,7 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 	var outcome *Outcome
 	if FetchPermitted(issuer, c.Fetch) {
 		src, _ := fetchSource(issuer)
+		src.HeldJWKSURI = heldJWKSURI(issuer)
 		o := c.Keys.Obtain(ctx, string(req.ClusterName), src)
 		outcome = &o
 		requeue = min(requeue, o.Next)
@@ -151,6 +152,23 @@ func fetchSource(issuer *iamv1alpha1.WorkloadIdentityIssuer) (Source, bool) {
 		src.ExplicitURL = oidc.JWKS.ExplicitURL
 	}
 	return src, true
+}
+
+// fromSameSource says the issuer's status describes a key set fetched from the source its spec names now: discovery,
+// or the same explicit URL.
+func fromSameSource(issuer *iamv1alpha1.WorkloadIdentityIssuer) bool {
+	status, oidc := &issuer.Status, issuer.Spec.OIDC
+	return oidc != nil && status.JWKSURI != "" && status.KeySetSource == oidc.JWKS.Source &&
+		(oidc.JWKS.Source != iamv1alpha1.JWKSSourceExplicitURL || status.JWKSURI == oidc.JWKS.ExplicitURL)
+}
+
+// heldJWKSURI is the key set URL the issuer's status has usable keys from, when they came from the source its spec
+// names now, or "". It's read from status, not from the cache, so an entry the cache drops doesn't lose it.
+func heldJWKSURI(issuer *iamv1alpha1.WorkloadIdentityIssuer) string {
+	if !fromSameSource(issuer) || issuer.Status.KeySet == "" || issuer.Status.KeySet == emptyKeySet {
+		return ""
+	}
+	return issuer.Status.JWKSURI
 }
 
 // verifiedDomainHosts returns the domain names of the project's Domains whose ownership is verified.
@@ -351,9 +369,7 @@ func evaluateFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now time.Time, 
 func keepFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now time.Time, grace time.Duration,
 	reason, message, clearReason string) (bool, string, string, bool) {
 	status := &issuer.Status
-	oidc := issuer.Spec.OIDC
-	sameSource := status.JWKSURI != "" && status.KeySetSource == oidc.JWKS.Source &&
-		(oidc.JWKS.Source != iamv1alpha1.JWKSSourceExplicitURL || status.JWKSURI == oidc.JWKS.ExplicitURL)
+	sameSource := fromSameSource(issuer)
 	var since time.Time
 	if status.LastFetchTime != nil {
 		since = status.LastFetchTime.Time

@@ -30,6 +30,11 @@ const (
 	// projectSlots is the most fetches one project may have in flight, so one project's slow servers can't hold every
 	// slot while others wait.
 	projectSlots = 3
+	// reserveSlots and reserveHostTokens are kept back for issuers that already have keys: a fetch for any other
+	// issuer must leave that many of the slots and of its host's tokens, so many projects naming new URLs can't hold
+	// back the refreshes that keep existing issuers' keys current.
+	reserveSlots      = 2
+	reserveHostTokens = hostBurst / 4
 	// busyRetry is when to look again at a URL another reconcile is fetching, or when every slot is taken.
 	busyRetry = 5 * time.Second
 	// idleEntry is how long an entry no reconcile reads is kept: URLs are chosen by customers, and a live issuer is
@@ -54,6 +59,9 @@ type fetcher interface {
 type Source struct {
 	IssuerURI   string
 	ExplicitURL string
+	// HeldJWKSURI is the key set URL the issuer's status already has usable keys from, fetched from this same source;
+	// empty when it has none. Its fetches, and its discovery document's, may use the reserve.
+	HeldJWKSURI string
 }
 
 // Outcome is what the cache knows of one issuer's key set. Its times are in whole seconds, as status holds them, so
@@ -84,6 +92,10 @@ type Cache struct {
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
 	slots  chan struct{}
+	// fresh bounds the fetches outside the reserve, below slots; one is taken first, so the reserve can't be raced away.
+	fresh chan struct{}
+	// maxEntries is the cache's target size.
+	maxEntries int
 	// hosts bounds the fetches to each URL host, across every project; shares bounds each project's fetches to each.
 	hosts  hostLimits
 	shares hostLimits
@@ -102,13 +114,15 @@ func NewCache(f fetcher, slots int) *Cache {
 		slots = DefaultFetchSlots
 	}
 	return &Cache{
-		f:        f,
-		now:      time.Now,
-		jitter:   func(d time.Duration) time.Duration { return time.Duration(float64(d) * (0.9 + 0.2*rand.Float64())) },
-		slots:    make(chan struct{}, slots),
-		entries:  map[string]*entry{},
-		projects: map[string]int{},
-		shares:   hostLimits{inFlight: projectSlots, burst: shareBurst, refill: shareRefill},
+		f:          f,
+		now:        time.Now,
+		jitter:     func(d time.Duration) time.Duration { return time.Duration(float64(d) * (0.9 + 0.2*rand.Float64())) },
+		slots:      make(chan struct{}, slots),
+		fresh:      make(chan struct{}, max(1, slots-reserveSlots)),
+		maxEntries: maxEntries,
+		entries:    map[string]*entry{},
+		projects:   map[string]int{},
+		shares:     hostLimits{inFlight: projectSlots, burst: shareBurst, refill: shareRefill},
 	}
 }
 
@@ -146,7 +160,7 @@ func (c *Cache) Obtain(ctx context.Context, project string, src Source) Outcome 
 	var out Outcome
 	jwksURI := src.ExplicitURL
 	if jwksURI == "" {
-		d := c.refresh(ctx, c.entry("discovery "+src.IssuerURI, now), project, hostOf(src.IssuerURI), now, func(ctx context.Context, etag string) (string, fetch.Result, error) {
+		d := c.refresh(ctx, c.entry("discovery "+src.IssuerURI, now), project, hostOf(src.IssuerURI), src.HeldJWKSURI != "", now, func(ctx context.Context, etag string) (string, fetch.Result, error) {
 			return c.f.Discovery(ctx, src.IssuerURI, etag)
 		})
 		if d.busy {
@@ -166,7 +180,8 @@ func (c *Cache) Obtain(ctx context.Context, project string, src Source) Outcome 
 		}
 		jwksURI = d.value
 	}
-	k := c.refresh(ctx, c.entry("keys "+jwksURI, now), project, hostOf(jwksURI), now, func(ctx context.Context, etag string) (string, fetch.Result, error) {
+	// The key set's fetch uses the reserve only for the URL the issuer's keys came from, not one a document names anew.
+	k := c.refresh(ctx, c.entry("keys "+jwksURI, now), project, hostOf(jwksURI), src.HeldJWKSURI != "" && src.HeldJWKSURI == jwksURI, now, func(ctx context.Context, etag string) (string, fetch.Result, error) {
 		r, err := c.f.KeySet(ctx, jwksURI, etag)
 		return string(r.Body), r, err
 	})
@@ -204,7 +219,7 @@ func (c *Cache) entry(key string, now time.Time) *entry {
 func (c *Cache) evict(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if now.Sub(c.evictedAt) < time.Minute && len(c.entries) <= maxEntries {
+	if now.Sub(c.evictedAt) < time.Minute && len(c.entries) <= c.maxEntries {
 		return
 	}
 	c.evictedAt = now
@@ -227,12 +242,12 @@ func (c *Cache) evict(now time.Time) {
 			kept = append(kept, idle{key, usedAt})
 		}
 	}
-	if len(c.entries) <= maxEntries {
+	if len(c.entries) <= c.maxEntries {
 		return
 	}
 	// Still over the cap: drop the least recently read entries not being fetched.
 	slices.SortFunc(kept, func(a, b idle) int { return a.usedAt.Compare(b.usedAt) })
-	for _, k := range kept[:min(len(kept), len(c.entries)-maxEntries)] {
+	for _, k := range kept[:min(len(kept), len(c.entries)-c.maxEntries)] {
 		delete(c.entries, k.key)
 	}
 }
@@ -258,8 +273,9 @@ func (c *Cache) projectDone(project string) {
 }
 
 // refresh fetches e's URL when it is due, a slot is free and its host is within both the project's share and the
-// per-host limit, and returns e's state. A value already held is kept across failures and 304s.
-func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, now time.Time,
+// per-host limit, and returns e's state. Unless held says the issuer already has keys from this URL's source, the
+// fetch must also leave the reserve. A value already held is kept across failures and 304s.
+func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, held bool, now time.Time,
 	get func(ctx context.Context, etag string) (string, fetch.Result, error)) state {
 	e.mu.Lock()
 	due := !e.fetching && (e.attemptAt.IsZero() ||
@@ -285,24 +301,42 @@ func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, now
 		s.next = next
 		return s
 	}
+	spare := 0.0
+	if !held {
+		select {
+		case c.fresh <- struct{}{}:
+		default:
+			return waiting(busyRetry)
+		}
+		spare = reserveHostTokens
+	}
+	release := func() {
+		<-c.slots
+		if !held {
+			<-c.fresh
+		}
+	}
 	select {
 	case c.slots <- struct{}{}:
 	default:
+		if !held {
+			<-c.fresh
+		}
 		return waiting(busyRetry)
 	}
 	if !c.takeProject(project) {
-		<-c.slots
+		release()
 		return waiting(busyRetry)
 	}
 	share := project + "\x00" + host
 	if ok, wait := c.shares.take(share, now); !ok {
-		<-c.slots
+		release()
 		c.projectDone(project)
 		return waiting(wait)
 	}
-	if ok, wait := c.hosts.take(host, now); !ok {
+	if ok, wait := c.hosts.takeSparing(host, now, spare); !ok {
 		c.shares.giveBack(share)
-		<-c.slots
+		release()
 		c.projectDone(project)
 		return waiting(wait)
 	}
@@ -314,7 +348,7 @@ func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, now
 		// The slot and the in-flight counts come back however the fetch ends: a panic reading a customer's document
 		// becomes that URL's failure, rather than a slot lost for good and a URL never fetched again.
 		defer func() {
-			<-c.slots
+			release()
 			c.hosts.done(host)
 			c.shares.done(share)
 			c.projectDone(project)
