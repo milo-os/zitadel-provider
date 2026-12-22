@@ -23,8 +23,10 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -58,6 +60,7 @@ import (
 	mcsingle "sigs.k8s.io/multicluster-runtime/providers/single"
 
 	"go.miloapis.com/auth-provider-zitadel/internal/controller"
+	"go.miloapis.com/auth-provider-zitadel/internal/workloadidentity/fetch"
 	"go.miloapis.com/auth-provider-zitadel/internal/workloadidentity/keyset"
 	zitadelHtppClient "go.miloapis.com/auth-provider-zitadel/internal/zitadel"
 	pkgzitadel "go.miloapis.com/auth-provider-zitadel/pkg/zitadel"
@@ -133,6 +136,12 @@ and manages the auth provider lifecycle.`,
 		"Report which abandoned accounts would be collected without deleting them. Defaults TRUE because this deletes user accounts.")
 	cmd.Flags().BoolVar(&cfg.EnableWorkloadIdentityIssuers, "enable-workload-identity-issuers", cfg.EnableWorkloadIdentityIssuers,
 		"Run the WorkloadIdentityIssuer controllers in project control planes. Where the WorkloadIdentityIssuer kind is not served, they are skipped with a warning.")
+	cmd.Flags().BoolVar(&cfg.EnableWorkloadIdentityIssuerKeyFetching, "enable-workload-identity-issuer-key-fetching", cfg.EnableWorkloadIdentityIssuerKeyFetching,
+		"Fetch the keys of every enabled WorkloadIdentityIssuer whose keys come from its discovery document or an explicit URL. Off, such an issuer keeps keys fetched before only for the key-set grace, and one never fetched gets none. Needs --enable-workload-identity-issuers; alone it does nothing.")
+	cmd.Flags().StringSliceVar(&cfg.WorkloadIdentityIssuerFetchAllowedPrefixes, "workload-identity-issuer-fetch-allowed-prefixes", cfg.WorkloadIdentityIssuerFetchAllowedPrefixes,
+		"Address prefixes (CIDR), beyond public addresses, the WorkloadIdentityIssuer controller may fetch issuer keys from: for a test environment whose discovery server is on a private address. Leave it empty for public addresses only. A prefix shorter than /16 (IPv4) or /64 (IPv6), or overlapping loopback, link-local or unspecified addresses, is refused.")
+	cmd.Flags().DurationVar(&cfg.WorkloadIdentityIssuerKeySetGrace, "workload-identity-issuer-key-set-grace", cfg.WorkloadIdentityIssuerKeySetGrace,
+		"How long a fetched issuer key set is kept, with Ready true, while its fetches fail.")
 
 	// Leader election flags
 	cmd.Flags().BoolVar(&cfg.LeaderElection.Enabled, "leader-elect", cfg.LeaderElection.Enabled, "Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.")
@@ -426,7 +435,15 @@ func runController(cfg *config.ControllerConfig, globalConfig *config.GlobalConf
 	if serverConfig.Discovery.Mode == milomulticluster.ProviderMilo {
 		servedKinds = coreControlPlaneCluster.GetRESTMapper()
 	}
-	workloadIdentityIssuers, err := setupWorkloadIdentityIssuerControllers(cfg.EnableWorkloadIdentityIssuers, mgr, servedKinds)
+	if cfg.EnableWorkloadIdentityIssuerKeyFetching && !cfg.EnableWorkloadIdentityIssuers {
+		setupLog.Info("--enable-workload-identity-issuer-key-fetching does nothing without --enable-workload-identity-issuers")
+	}
+	issuerKeys, err := workloadIdentityIssuerController(cfg.EnableWorkloadIdentityIssuerKeyFetching, cfg.WorkloadIdentityIssuerFetchAllowedPrefixes, cfg.WorkloadIdentityIssuerKeySetGrace)
+	if err != nil {
+		setupLog.Error(err, "invalid WorkloadIdentityIssuer settings")
+		os.Exit(1)
+	}
+	workloadIdentityIssuers, err := setupWorkloadIdentityIssuerControllers(cfg.EnableWorkloadIdentityIssuers, mgr, servedKinds, issuerKeys)
 	if err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "WorkloadIdentityIssuer")
 		os.Exit(1)
@@ -702,7 +719,7 @@ func initializeClusterDiscovery(
 // not engage a cluster, and every controller on it would stop. So a kind that
 // is not served leaves them out, with a warning, and the rest run as before.
 // The check runs once, at startup.
-func setupWorkloadIdentityIssuerControllers(enabled bool, mgr mcmanager.Manager, servedKinds meta.RESTMapper) (bool, error) {
+func setupWorkloadIdentityIssuerControllers(enabled bool, mgr mcmanager.Manager, servedKinds meta.RESTMapper, issuerKeys *keyset.Controller) (bool, error) {
 	if !enabled {
 		return false, nil
 	}
@@ -715,10 +732,67 @@ func setupWorkloadIdentityIssuerControllers(enabled bool, mgr mcmanager.Manager,
 			"error", err.Error())
 		return false, nil
 	}
-	if err := (&keyset.Controller{}).SetupWithManager(mgr); err != nil {
+	if issuerKeys == nil {
+		issuerKeys = &keyset.Controller{}
+	}
+	if err := issuerKeys.SetupWithManager(mgr); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// neverFetchedPrefixes can't be added to the fetch's allowed addresses: loopback, link-local (cloud metadata
+// services among them) and unspecified, in both families.
+var neverFetchedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("::/128"), netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("fe80::/10"),
+}
+
+// workloadIdentityIssuerController builds the key-set controller from its flags: the extra address prefixes its
+// fetches may dial, and how long a fetched key set is kept while fetches fail. The address checks are narrowed for a
+// test environment, never switched off: a prefix shorter than /16 (IPv4) or /64 (IPv6), written as IPv4-mapped IPv6, or
+// overlapping loopback, link-local or unspecified addresses is refused.
+func workloadIdentityIssuerController(fetching bool, prefixes []string, grace time.Duration) (*keyset.Controller, error) {
+	allow, err := fetchAllow(prefixes)
+	if err != nil {
+		return nil, err
+	}
+	if grace <= 0 {
+		return nil, errors.New("--workload-identity-issuer-key-set-grace must be positive")
+	}
+	fetcher := &fetch.Fetcher{Dialer: &fetch.Dialer{Allow: allow}, UserAgent: keyset.UserAgent}
+	return &keyset.Controller{Fetch: fetching, Keys: keyset.NewCache(fetcher, keyset.DefaultFetchSlots), Grace: grace}, nil
+}
+
+// fetchAllow is the fetch's address policy: public addresses, plus the flag's prefixes. With none it is public
+// addresses only, the default.
+func fetchAllow(prefixes []string) (fetch.Allow, error) {
+	const flag = "--workload-identity-issuer-fetch-allowed-prefixes"
+	allowed := make([]netip.Prefix, 0, len(prefixes))
+	for _, p := range prefixes {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(p))
+		if err != nil {
+			return fetch.Allow{}, fmt.Errorf("%s: %w", flag, err)
+		}
+		prefix = prefix.Masked()
+		floor := 16
+		if prefix.Addr().Is6() {
+			floor = 64
+		}
+		switch {
+		case prefix.Addr().Is4In6():
+			return fetch.Allow{}, fmt.Errorf("%s: %s is an IPv4-mapped prefix; write it as IPv4", flag, prefix)
+		case prefix.Bits() < floor:
+			return fetch.Allow{}, fmt.Errorf("%s: %s is shorter than /%d; the address checks are narrowed, never switched off", flag, prefix, floor)
+		}
+		for _, never := range neverFetchedPrefixes {
+			if never.Overlaps(prefix) {
+				return fetch.Allow{}, fmt.Errorf("%s: %s overlaps %s, which is never fetched from (loopback, link-local or unspecified)", flag, prefix, never)
+			}
+		}
+		allowed = append(allowed, prefix)
+	}
+	return fetch.NewAllow(allowed...), nil
 }
 
 func ignoreCanceled(err error) error {
