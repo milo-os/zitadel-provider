@@ -82,7 +82,7 @@ func TestEvaluateRefusals(t *testing.T) {
 			i.Spec.OIDC.JWKS.Inline = `{"keys":[` + edKey + `,{"kty":"EC","crv":"P-256","kid":"k3","x":"AA","y":"AA","d":"AA"}]}`
 		}, metav1.ConditionTrue, "KeysDropped"},
 		{"a document that is not a key set", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC.JWKS.Inline = `[]` }, metav1.ConditionFalse, "NoUsableKeys"},
-		{"a key set that must be fetched", func(i *iamv1alpha1.WorkloadIdentityIssuer) {
+		{"a key set to fetch, with fetching off", func(i *iamv1alpha1.WorkloadIdentityIssuer) {
 			i.Spec.OIDC.JWKS = iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceDiscovery}
 		}, metav1.ConditionFalse, "KeySourceNotSupported"},
 	}
@@ -127,15 +127,18 @@ func TestEvaluateClearsTheKeySetWithoutAVerifiedOne(t *testing.T) {
 	now := metav1.NewTime(time.Unix(1_800_000_000, 0))
 	later := metav1.NewTime(now.Add(time.Minute))
 	good := `{"keys":[` + edKey + `]}`
+	// fetched says the key set is now fetched: lastFetchTime then records the last successful fetch, so clearing
+	// the inline keys leaves it as it was.
 	cases := []struct {
-		name string
-		edit func(*iamv1alpha1.WorkloadIdentityIssuer)
+		name    string
+		edit    func(*iamv1alpha1.WorkloadIdentityIssuer)
+		fetched bool
 	}{
-		{"a document that stops parsing", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC.JWKS.Inline = "not json" }},
-		{"a key source that isn't read yet", func(i *iamv1alpha1.WorkloadIdentityIssuer) {
+		{"a document that stops parsing", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC.JWKS.Inline = "not json" }, false},
+		{"a key source to fetch", func(i *iamv1alpha1.WorkloadIdentityIssuer) {
 			i.Spec.OIDC.JWKS = iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceDiscovery}
-		}},
-		{"no OIDC settings", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC = nil }},
+		}, true},
+		{"no OIDC settings", func(i *iamv1alpha1.WorkloadIdentityIssuer) { i.Spec.OIDC = nil }, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,7 +146,11 @@ func TestEvaluateClearsTheKeySetWithoutAVerifiedOne(t *testing.T) {
 			Evaluate(issuer, now)
 			tc.edit(issuer)
 			Evaluate(issuer, later)
-			if s := issuer.Status; s.KeySet != "" || s.KeySetGeneration != 2 || !s.LastFetchTime.Equal(&later) {
+			fetchedAt := later
+			if tc.fetched {
+				fetchedAt = now
+			}
+			if s := issuer.Status; s.KeySet != "" || s.KeySetGeneration != 2 || !s.LastFetchTime.Equal(&fetchedAt) {
 				t.Fatalf("status kept keys that are no longer verified: %+v", s)
 			}
 			if c := condition(t, issuer, "Ready"); c.Status != metav1.ConditionFalse {

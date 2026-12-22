@@ -126,6 +126,24 @@ type ControllerConfig struct {
 	// with a warning, and the other controllers run as before.
 	EnableWorkloadIdentityIssuers bool
 
+	// EnableWorkloadIdentityIssuerKeyFetching lets the WorkloadIdentityIssuer
+	// controllers fetch keys from an issuer's discovery document or explicit
+	// URL. Off, such an issuer keeps keys fetched before only for the grace,
+	// and one never fetched gets none. It needs EnableWorkloadIdentityIssuers.
+	EnableWorkloadIdentityIssuerKeyFetching bool
+
+	// WorkloadIdentityIssuerFetchAllowedPrefixes are address prefixes, beyond
+	// public addresses, that the WorkloadIdentityIssuer controller may fetch
+	// issuer keys from: for a test environment whose discovery server is on a
+	// private address. Empty by default. A prefix shorter than /16 (IPv4) or /64
+	// (IPv6), or overlapping loopback, link-local or unspecified addresses, is
+	// refused.
+	WorkloadIdentityIssuerFetchAllowedPrefixes []string
+
+	// WorkloadIdentityIssuerKeySetGrace is how long a fetched key set is kept,
+	// with Ready true, while its fetches fail. Defaults to 24 hours.
+	WorkloadIdentityIssuerKeySetGrace time.Duration
+
 	// Zitadel connection details
 	Zitadel ZitadelConfig
 }
@@ -143,7 +161,9 @@ func NewControllerConfig() *ControllerConfig {
 		AbandonedAccountGCInterval: 6 * time.Hour,
 		AbandonedAccountGCDryRun:   true,
 
-		EnableWorkloadIdentityIssuers: false,
+		EnableWorkloadIdentityIssuers:           false,
+		EnableWorkloadIdentityIssuerKeyFetching: false,
+		WorkloadIdentityIssuerKeySetGrace:       24 * time.Hour,
 
 		LeaderElection: LeaderElectionConfig{
 			Enabled:         false,

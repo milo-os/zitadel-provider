@@ -540,3 +540,49 @@ func TestDiscoveryOfALongIssuer(t *testing.T) {
 		t.Fatalf("an issuer of 513 bytes: %v, want ErrURL", err)
 	}
 }
+
+// Every host a URL parser reads as an IPv4 address is refused at the URL check, before anything is resolved: hex,
+// shortened and single-number forms as well as dotted decimals.
+func TestCheckURLRefusesEveryNumericHost(t *testing.T) {
+	for _, u := range []string{
+		"https://203.0.114.1/keys", "https://203.0.114.1./keys", "https://0x7f.0.0.1/keys", "https://0x7f000001/keys",
+		"https://0X7F.1/keys", "https://127.1/keys", "https://2130706433/keys", "https://0x/keys",
+	} {
+		if err := CheckURL(u, false); !errors.Is(err, ErrURL) {
+			t.Errorf("%q: err = %v, want ErrURL", u, err)
+		}
+	}
+	for _, u := range []string{"https://0x7f.example.com/keys", "https://123.example.com/keys", "https://idp.example.com1/keys"} {
+		if err := CheckURL(u, false); err != nil {
+			t.Errorf("%q: %v", u, err)
+		}
+	}
+}
+
+// A declared length over the limit is refused on the header alone, before any of the body is read.
+func TestGetRefusesADeclaredLengthOverTheLimit(t *testing.T) {
+	s := oneSite(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(KeySetLimit+1))
+		w.WriteHeader(http.StatusOK)
+	})
+	_, err := s.fetcher().Get(context.Background(), keysURL, KeySetLimit, "")
+	if !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), "declared") {
+		t.Fatalf("err = %v, want ErrTooLarge for the declared length", err)
+	}
+}
+
+// A key set's host is checked like a discovery document's: a jwks_uri whose host resolves to a private address is
+// refused before any connection.
+func TestKeySetRefusesAKeyHostOnAPrivateAddress(t *testing.T) {
+	r := &stubResolver{answers: [][]string{{"10.0.0.7"}}}
+	d := &recordingDial{}
+	f := &Fetcher{Dialer: &Dialer{Resolver: r, Dial: d.dial, Allow: NewAllow()}}
+	_, err := f.KeySet(context.Background(), "https://keys.example.com/jwks", "")
+	var refused *RefusedAddressError
+	if !errors.As(err, &refused) || refused.Addr != netip.MustParseAddr("10.0.0.7") {
+		t.Fatalf("err = %v, want a refusal naming 10.0.0.7", err)
+	}
+	if len(d.dialed) != 0 {
+		t.Fatalf("dialed %v", d.dialed)
+	}
+}

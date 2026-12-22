@@ -2,8 +2,11 @@ package keyset
 
 import (
 	"context"
+	"crypto/tls"
+	stderrors "errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -18,10 +21,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
+	mccontroller "sigs.k8s.io/multicluster-runtime/pkg/controller"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+
+	"go.miloapis.com/auth-provider-zitadel/internal/workloadidentity/fetch"
 )
 
 // defaultOIDCMaxTokenLifetime bounds an OIDC issuer's tokens when spec.maxTokenLifetime is unset.
@@ -33,10 +39,41 @@ const recheckInterval = 5 * time.Minute
 // domainList is the networking.datumapis.com Domain kind, read without importing its module.
 var domainList = schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "DomainList"}
 
+// DefaultGrace is how long a fetched key set is kept, with Ready true, while its fetches fail.
+const DefaultGrace = 24 * time.Hour
+
+// UserAgent names the controller in its fetches.
+const UserAgent = "datum-workload-identity-issuer-controller (zitadel-provider)"
+
+// maxConcurrentReconciles is twice the fetch slots, so reconciles that fetch nothing (a disable, a Domain change,
+// an inline issuer) still run while every slot is taken.
+const maxConcurrentReconciles = 2 * DefaultFetchSlots
+
+// emptyKeySet is the key set UsableKeys returns when no key is usable.
+const emptyKeySet = `{"keys":[]}`
+
 // Controller verifies each WorkloadIdentityIssuer's signing keys and publishes the usable ones, with the
-// issuer's exact iss value and its conditions, in status. It runs in every project control plane.
+// issuer's exact iss value and its conditions, in status. While Fetch is set, it fetches keys from an issuer's
+// discovery document or explicit URL. It runs in every project control plane.
 type Controller struct {
 	mgr mcmanager.Manager
+	// Fetch turns key fetching on: every enabled issuer whose keys come from a URL is fetched. Off, such an issuer
+	// keeps keys fetched before only for Grace, and one never fetched gets none.
+	Fetch bool
+	// Keys fetches key sets for every project. Nil means a cache over a fetch.Fetcher that dials public
+	// addresses only.
+	Keys *Cache
+	// Grace is how long a fetched key set is kept while its fetches fail. Zero means DefaultGrace.
+	Grace time.Duration
+	// Now returns the time. Nil means time.Now.
+	Now func() time.Time
+}
+
+func (c *Controller) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
 }
 
 // +kubebuilder:rbac:groups=iam.miloapis.com,resources=workloadidentityissuers,verbs=get;list;watch
@@ -57,14 +94,22 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	before := issuer.Status.DeepCopy()
-	Evaluate(issuer, metav1.Now())
 	// A failure to list Domains leaves DomainVerified as it was, never flipping it, while the rest of status is still
 	// written: disabling an issuer or changing its keys must not wait on Domains. The error is returned once status
-	// is written, so the request is retried.
+	// is written, so the request is retried. DomainVerified is settled first, since it gates fetching.
 	verifiedHosts, listErr := verifiedDomainHosts(ctx, cl)
 	if listErr == nil {
 		SetDomainVerified(issuer, verifiedHosts)
 	}
+	requeue := recheckInterval
+	var outcome *Outcome
+	if FetchPermitted(issuer, c.Fetch) {
+		src, _ := fetchSource(issuer)
+		o := c.Keys.Obtain(ctx, string(req.ClusterName), src)
+		outcome = &o
+		requeue = min(requeue, o.Next)
+	}
+	evaluate(issuer, metav1.NewTime(c.now()), outcome, c.Grace, c.Fetch)
 	if !equality.Semantic.DeepEqual(before, &issuer.Status) {
 		if err := cl.Status().Update(ctx, issuer); err != nil {
 			if errors.IsNotFound(err) {
@@ -80,7 +125,32 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 	if listErr != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to list Domains: %w", listErr)
 	}
-	return ctrl.Result{RequeueAfter: recheckInterval}, nil
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// FetchPermitted is the one place that decides whether the controller fetches an issuer's keys: while fetching is
+// on, every enabled issuer not being deleted whose keys come from its discovery document or an explicit URL, whether
+// or not its host is a verified Domain. DomainVerified is information for consumers, not a gate. The fetch's address checks keep every
+// request off private addresses, and the per-host limit bounds how hard the controller presses any one server.
+func FetchPermitted(issuer *iamv1alpha1.WorkloadIdentityIssuer, fetching bool) bool {
+	_, fromURL := fetchSource(issuer)
+	return fetching && fromURL && !issuer.Spec.Disabled && issuer.DeletionTimestamp == nil
+}
+
+// notFetchingMessage is Ready's message for keys from a URL while fetching is off.
+const notFetchingMessage = "key fetching is turned off on this controller; use an inline key set"
+
+// fetchSource says where an issuer's keys are fetched from, and false for an inline key set or no spec.oidc.
+func fetchSource(issuer *iamv1alpha1.WorkloadIdentityIssuer) (Source, bool) {
+	oidc := issuer.Spec.OIDC
+	if oidc == nil || oidc.JWKS.Source == iamv1alpha1.JWKSSourceInline {
+		return Source{}, false
+	}
+	src := Source{IssuerURI: oidc.IssuerURI}
+	if oidc.JWKS.Source == iamv1alpha1.JWKSSourceExplicitURL {
+		src.ExplicitURL = oidc.JWKS.ExplicitURL
+	}
+	return src, true
 }
 
 // verifiedDomainHosts returns the domain names of the project's Domains whose ownership is verified.
@@ -125,11 +195,27 @@ func SetDomainVerified(issuer *iamv1alpha1.WorkloadIdentityIssuer, verifiedHosts
 		fmt.Sprintf("no verified Domain in this project is %s", host))
 }
 
-// Evaluate sets the issuer's status from its spec and the time. It changes the key set's generation and
-// fetch time only when the published key set changes. Status carries spec.requiredClaims too, so a
+// Evaluate sets the issuer's status from its spec and the time, with fetching off. It changes the key set's
+// generation and fetch time only when the published key set changes. Status carries spec.requiredClaims too, so a
 // consumer reads the whole issuer from status.
 func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
+	evaluate(issuer, now, nil, DefaultGrace, false)
+}
+
+// EvaluateFetched is Evaluate with fetching on, and what the cache knows of a fetched key set: outcome is nil when
+// nothing is known yet, and grace is how long a fetched key set is kept while its fetches fail.
+func EvaluateFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time, outcome *Outcome, grace time.Duration) {
+	evaluate(issuer, now, outcome, grace, true)
+}
+
+func evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time, outcome *Outcome, grace time.Duration,
+	fetching bool) {
+	if grace <= 0 {
+		grace = DefaultGrace
+	}
 	status := &issuer.Status
+	previous := status.DeepCopy()
+	specChanged := previous.ObservedGeneration != issuer.Generation
 	status.ObservedGeneration = issuer.Generation
 	status.RequiredClaims = nil
 	if len(issuer.Spec.RequiredClaims) > 0 {
@@ -141,18 +227,17 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 		setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerDisabledCondition, false, iamv1alpha1.WorkloadIdentityIssuerEnabledReason, "the issuer is enabled")
 	}
 
-	// publish sets the key set in status, moving its generation and fetch time only when it changes. Without a
-	// verified key set it is cleared, so status never holds keys the spec no longer verifies. A disabled issuer
+	// publish sets an inline key set in status, moving its generation and fetch time only when it changes. Without
+	// a verified key set it is cleared, so status never holds keys the spec no longer verifies. A disabled issuer
 	// keeps its keys, with Ready false.
 	publish := func(keySet string) {
 		if keySet != status.KeySet {
-			status.KeySet = keySet
-			status.KeySetGeneration++
+			setKeySet(status, keySet)
 			status.LastFetchTime = &now
 		}
 	}
 
-	ready, reason, message := false, "", ""
+	ready, reason, message, setReady := false, "", "", true
 	switch {
 	case issuer.Spec.OIDC != nil:
 		oidc := issuer.Spec.OIDC
@@ -164,10 +249,10 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 		status.MaxTokenLifetime = &metav1.Duration{Duration: lifetime}
 
 		if oidc.JWKS.Source != iamv1alpha1.JWKSSourceInline {
-			publish("")
-			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerKeySourceNotSupportedReason, "fetching key sets is not supported yet; use an inline key set"
+			ready, reason, message, setReady = evaluateFetched(issuer, now.Time, outcome, grace, specChanged, fetching)
 			break
 		}
+		status.JWKSURI, status.KeySetSource, status.LastAttemptTime = "", "", nil
 		published, dropped, err := UsableKeys(oidc.JWKS.Inline)
 		if err != nil {
 			publish("")
@@ -175,22 +260,205 @@ func Evaluate(issuer *iamv1alpha1.WorkloadIdentityIssuer, now metav1.Time) {
 			break
 		}
 		publish(published)
-		switch {
-		case published == `{"keys":[]}`:
-			ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, droppedMessage("no usable key: ", dropped)
-		case len(dropped) > 0:
-			ready, reason, message = true, iamv1alpha1.WorkloadIdentityIssuerKeysDroppedReason, droppedMessage("left out: ", dropped)
-		default:
-			ready, reason, message = true, iamv1alpha1.WorkloadIdentityIssuerKeySetVerifiedReason, "the key set is verified"
-		}
+		ready, reason, message = judge(published, dropped)
 	default:
 		publish("")
 		ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, "spec.oidc is not set"
 	}
 	if issuer.Spec.Disabled {
-		ready, reason, message = false, iamv1alpha1.WorkloadIdentityIssuerDisabledReason, "spec.disabled is set"
+		ready, reason, message, setReady = false, iamv1alpha1.WorkloadIdentityIssuerDisabledReason, "spec.disabled is set", true
 	}
-	setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerReadyCondition, ready, reason, message)
+	if setReady {
+		setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerReadyCondition, ready, reason, message)
+	} else if specChanged {
+		// Nothing was known yet for a changed spec, so status is left wholly as it was: it describes the old spec, its
+		// observedGeneration says so, and the next pass still sees the change. Otherwise a failing fetch then would
+		// keep the old source's keys, beside the new spec's claims. The old key set still expires on such a pass, so a
+		// change that waits can't keep a fetched key set past its grace.
+		issuer.Status = *previous
+		if since, ok := expired(&issuer.Status, now.Time, grace); ok {
+			setKeySet(&issuer.Status, "")
+			setCondition(issuer, iamv1alpha1.WorkloadIdentityIssuerReadyCondition, false, iamv1alpha1.WorkloadIdentityIssuerKeySetStaleReason,
+				fmt.Sprintf("no key set fetched since %s, longer than %s", since.UTC().Format(time.RFC3339), grace))
+		}
+	}
+}
+
+// expired reports whether status publishes a fetched key set (not pasted keys) older than grace, and when it was fetched.
+func expired(status *iamv1alpha1.WorkloadIdentityIssuerStatus, now time.Time, grace time.Duration) (time.Time, bool) {
+	if status.JWKSURI == "" || status.KeySet == "" || status.LastFetchTime == nil || now.Sub(status.LastFetchTime.Time) <= grace {
+		return time.Time{}, false
+	}
+	return status.LastFetchTime.Time, true
+}
+
+// evaluateFetched sets a fetched key set in status and returns Ready, or false for setReady to leave Ready as it
+// is. Fetched keys are published when a fetch succeeded. When fetches fail, or fetching is turned off, the last key
+// set is kept with Ready true for grace after its last successful fetch, but only while it came from the same source:
+// a spec change since status was written, or another explicit URL, clears it at once. Past grace it is cleared with
+// KeySetStale, which stays while JWKSURI names the source that went stale. With fetching off, an issuer that never
+// had a fetched key set gets KeySourceNotSupported, as before fetching existed.
+func evaluateFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now time.Time, outcome *Outcome, grace time.Duration,
+	specChanged, fetching bool) (bool, string, string, bool) {
+	status := &issuer.Status
+	if issuer.Spec.Disabled {
+		// A disabled issuer isn't fetched and keeps its key set as it was; its caller sets Ready.
+		return false, "", "", true
+	}
+	if !fetching {
+		// Turning fetching off is never a hard stop for keys already fetched: they run out like a failing fetch's.
+		return keepFetched(issuer, now, grace, iamv1alpha1.WorkloadIdentityIssuerKeySetFetchFailedReason,
+			notFetchingMessage, iamv1alpha1.WorkloadIdentityIssuerKeySourceNotSupportedReason)
+	}
+	if outcome == nil || outcome.Busy {
+		// Nothing is known yet: status stays as it is until a fetch reports, within the key set's grace.
+		return deferred(status, now, grace, specChanged)
+	}
+	if !outcome.AttemptAt.IsZero() {
+		at := metav1.NewTime(outcome.AttemptAt)
+		status.LastAttemptTime = &at
+	}
+	failure, reason := outcome.Err, outcome.Reason
+	message := ""
+	if failure == nil && !outcome.FetchedAt.IsZero() && now.Sub(outcome.FetchedAt) > grace {
+		// The cache couldn't refresh (every slot taken, or the host's limit reached) and answered with what it fetched
+		// before: past the grace, that is a key set no fetch has confirmed for too long.
+		failure, reason = errNoFetchRan, iamv1alpha1.WorkloadIdentityIssuerKeySetFetchFailedReason
+	}
+	if failure == nil {
+		published, dropped, err := UsableKeys(outcome.Document)
+		if err == nil {
+			status.JWKSURI, status.KeySetSource = outcome.JWKSURI, issuer.Spec.OIDC.JWKS.Source
+			setKeySet(status, published)
+			fetched := metav1.NewTime(outcome.FetchedAt)
+			status.LastFetchTime = &fetched
+			ready, why, message := judge(published, dropped)
+			return ready, why, message, true
+		}
+		// UsableKeys judges the document's content, so its own words may be shown.
+		reason, message = iamv1alpha1.WorkloadIdentityIssuerKeySetFetchFailedReason, bounded(err.Error())
+	} else {
+		message = fetchMessage(failure)
+	}
+	return keepFetched(issuer, now, grace, reason, message, reason)
+}
+
+// keepFetched keeps the last fetched key set while it came from the issuer's current source and its last successful
+// fetch is within grace (Ready true, reason, and message with until when); past grace it clears it with KeySetStale;
+// with no such key set it clears what is there, with clearReason. The source is what status recorded with the key
+// set: its kind, and for an explicit URL the URL (issuerUri, a discovery source's other half, can't change). So an
+// edit that leaves the source alone, such as a new maxTokenLifetime, keeps the keys.
+func keepFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now time.Time, grace time.Duration,
+	reason, message, clearReason string) (bool, string, string, bool) {
+	status := &issuer.Status
+	oidc := issuer.Spec.OIDC
+	sameSource := status.JWKSURI != "" && status.KeySetSource == oidc.JWKS.Source &&
+		(oidc.JWKS.Source != iamv1alpha1.JWKSSourceExplicitURL || status.JWKSURI == oidc.JWKS.ExplicitURL)
+	var since time.Time
+	if status.LastFetchTime != nil {
+		since = status.LastFetchTime.Time
+	}
+	switch {
+	case sameSource && !since.IsZero() && now.Sub(since) > grace:
+		setKeySet(status, "")
+		return false, iamv1alpha1.WorkloadIdentityIssuerKeySetStaleReason, fmt.Sprintf("no key set fetched since %s, longer than %s: %s",
+			since.UTC().Format(time.RFC3339), grace, message), true
+	case sameSource && !since.IsZero() && status.KeySet != "" && status.KeySet != emptyKeySet:
+		return true, reason, fmt.Sprintf("%s; keeping the key set fetched at %s until %s", message,
+			since.UTC().Format(time.RFC3339), since.Add(grace).UTC().Format(time.RFC3339)), true
+	default:
+		setKeySet(status, "")
+		status.JWKSURI, status.KeySetSource = "", ""
+		return false, clearReason, message, true
+	}
+}
+
+// deferred is evaluateFetched's answer for a pass that learned nothing new about the key set (every fetch slot taken,
+// or the host's limit reached): status stays as it is, unless the published key set is older than grace, when it is
+// cleared with KeySetStale, as a failing fetch's would be.
+func deferred(status *iamv1alpha1.WorkloadIdentityIssuerStatus, now time.Time, grace time.Duration,
+	specChanged bool) (bool, string, string, bool) {
+	if specChanged || status.LastFetchTime == nil || status.KeySet == "" || now.Sub(status.LastFetchTime.Time) <= grace {
+		return false, "", "", false
+	}
+	since := status.LastFetchTime.Time
+	setKeySet(status, "")
+	return false, iamv1alpha1.WorkloadIdentityIssuerKeySetStaleReason, fmt.Sprintf("no key set fetched since %s, longer than %s",
+		since.UTC().Format(time.RFC3339), grace), true
+}
+
+// judge is Ready for a verified key set: published keys, and the reasons others were left out.
+func judge(published string, dropped []string) (bool, string, string) {
+	switch {
+	case published == emptyKeySet:
+		return false, iamv1alpha1.WorkloadIdentityIssuerNoUsableKeysReason, droppedMessage("no usable key: ", dropped)
+	case len(dropped) > 0:
+		return true, iamv1alpha1.WorkloadIdentityIssuerKeysDroppedReason, droppedMessage("left out: ", dropped)
+	default:
+		return true, iamv1alpha1.WorkloadIdentityIssuerKeySetVerifiedReason, "the key set is verified"
+	}
+}
+
+// setKeySet sets the published key set, moving its generation only when it changes.
+func setKeySet(status *iamv1alpha1.WorkloadIdentityIssuerStatus, keySet string) {
+	if keySet != status.KeySet {
+		status.KeySet = keySet
+		status.KeySetGeneration++
+	}
+}
+
+// The fixed phrases Ready's message gives for a failure below HTTP. The issuer's owner reads status, so it never carries
+// what a resolver or a dial said: those name internal addresses, the cluster's DNS server and the pod's own address, and
+// whether an internal name exists. A name that doesn't resolve and one that resolves only to private addresses get the
+// same phrase. The raw error goes to the controller's log.
+const (
+	unreachableMessage = "could not connect: the host has no public address that accepted a connection"
+	timeoutMessage     = "the request timed out"
+	certificateMessage = "the server's TLS certificate was not accepted for its host"
+	tlsMessage         = "the TLS handshake with the server failed"
+	noFetchRanMessage  = "no fetch could run: every fetch slot, or this host's share of them, was in use"
+)
+
+// errNoFetchRan stands for a pass whose cache couldn't refresh and answered with a key set older than the grace.
+var errNoFetchRan = stderrors.New("no fetch could run")
+
+// fetchMessage is what Ready's message may say about a failed fetch. Only the fetch package's own errors pass, bounded:
+// a URL refused by the API's rules, a redirect, an oversized body, an HTTP status, a body that isn't the JSON expected,
+// another issuer named. Anything else gets a fixed phrase.
+func fetchMessage(err error) string {
+	var status *fetch.StatusError
+	var certificate *tls.CertificateVerificationError
+	var netErr net.Error
+	var alert tls.AlertError
+	var record tls.RecordHeaderError
+	switch {
+	case stderrors.Is(err, errNoFetchRan):
+		return noFetchRanMessage
+	case stderrors.Is(err, fetch.ErrURL), stderrors.Is(err, fetch.ErrRedirect), stderrors.Is(err, fetch.ErrTooLarge),
+		stderrors.Is(err, fetch.ErrJSON), stderrors.Is(err, fetch.ErrIssuerMismatch), stderrors.As(err, &status):
+		return bounded(err.Error())
+	case stderrors.As(err, &certificate):
+		return certificateMessage
+	case stderrors.Is(err, context.DeadlineExceeded), stderrors.As(err, &netErr) && netErr.Timeout():
+		return timeoutMessage
+	case stderrors.As(err, &alert), stderrors.As(err, &record), strings.Contains(err.Error(), "tls: "):
+		// Some handshake failures, such as a protocol version the server refuses, have no type of their own; the
+		// phrase is fixed, so matching their text shows nothing of it.
+		return tlsMessage
+	default:
+		return unreachableMessage
+	}
+}
+
+// fetchMessageBudget bounds the part of Ready's message that quotes a fetch's error.
+const fetchMessageBudget = 1024
+
+// bounded cuts a message to fetchMessageBudget bytes, on a character boundary.
+func bounded(message string) string {
+	if len(message) <= fetchMessageBudget {
+		return message
+	}
+	return strings.ToValidUTF8(message[:fetchMessageBudget], "") + "..."
 }
 
 // readyMessageBudget bounds Ready's message, well under the API's limit of 32,768 characters on a condition's
@@ -235,8 +503,15 @@ func setCondition(issuer *iamv1alpha1.WorkloadIdentityIssuer, conditionType stri
 // SetupWithManager registers the controller on the multicluster manager.
 func (c *Controller) SetupWithManager(mgr mcmanager.Manager) error {
 	c.mgr = mgr
+	if c.Keys == nil {
+		c.Keys = NewCache(&fetch.Fetcher{UserAgent: UserAgent}, DefaultFetchSlots)
+	}
+	if c.Grace <= 0 {
+		c.Grace = DefaultGrace
+	}
 	return mcbuilder.ControllerManagedBy(mgr).
 		For(&iamv1alpha1.WorkloadIdentityIssuer{}).
 		Named("workloadidentityissuer-keyset").
+		WithOptions(mccontroller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}).
 		Complete(c)
 }

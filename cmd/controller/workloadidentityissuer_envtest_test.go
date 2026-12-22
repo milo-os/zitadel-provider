@@ -71,7 +71,7 @@ func runSingleModeWithTheFlagOn(t *testing.T, cfg *rest.Config) bool {
 		t.Fatal(err)
 	}
 
-	registered, err := setupWorkloadIdentityIssuerControllers(true, mgr, deploymentCluster.GetRESTMapper())
+	registered, err := setupWorkloadIdentityIssuerControllers(true, mgr, deploymentCluster.GetRESTMapper(), nil)
 	if err != nil {
 		t.Fatalf("setting up the WorkloadIdentityIssuer controllers: %v", err)
 	}

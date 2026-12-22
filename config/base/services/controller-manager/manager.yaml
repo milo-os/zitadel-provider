@@ -90,6 +90,7 @@ spec:
           - --core-control-plane-kubeconfig=$(CORE_CONTROL_PLANE_KUBECONFIG_PATH)
           # Workload identity configuration
           - --enable-workload-identity-issuers=$(ENABLE_WORKLOAD_IDENTITY_ISSUERS)
+          - --enable-workload-identity-issuer-key-fetching=$(ENABLE_WORKLOAD_IDENTITY_ISSUER_KEY_FETCHING)
         image: ghcr.io/milo-os/zitadel-provider:latest
         name: controller-manager
         env:
@@ -144,6 +145,8 @@ spec:
           value: ""
         # Workload identity environment variables
         - name: ENABLE_WORKLOAD_IDENTITY_ISSUERS
+          value: "false"
+        - name: ENABLE_WORKLOAD_IDENTITY_ISSUER_KEY_FETCHING
           value: "false"
         ports:
         - containerPort: 8081
