@@ -154,7 +154,7 @@ func TestCacheFailures(t *testing.T) {
 	}
 
 	f.discovery = func(string) (string, fetch.Result, error) {
-		return "", fetch.Result{}, fmt.Errorf("%w: %q", fetch.ErrIssuerMismatch, "https://other.example.com")
+		return "", fetch.Result{}, &fetch.Failure{Kind: fetch.ErrIssuerMismatch}
 	}
 	c, _ = testCache(f, 0)
 	if o = c.Obtain(context.Background(), "project", discovered); o.Reason != iamv1alpha1.WorkloadIdentityIssuerDiscoveryIssuerMismatchReason {
@@ -386,12 +386,12 @@ func TestEvaluateFetchedGateDisableAndBusy(t *testing.T) {
 		EvaluateFetched(i, metav1.NewTime(start.Add(time.Hour)), o, DefaultGrace)
 		ready(t, i, metav1.ConditionFalse, "NoUsableKeys")
 	})
-	t.Run("a long error is cut", func(t *testing.T) {
+	t.Run("an unknown error's text is never shown", func(t *testing.T) {
 		i := fetchedIssuer()
 		o := &Outcome{AttemptAt: start, Err: errors.New(strings.Repeat("x", 10<<10)), Reason: "KeySetFetchFailed"}
 		EvaluateFetched(i, metav1.NewTime(start), o, DefaultGrace)
-		if m := condition(t, i, "Ready").Message; len(m) > fetchMessageBudget+3 {
-			t.Fatalf("a message of %d bytes", len(m))
+		if m := condition(t, i, "Ready").Message; m != unreachableMessage {
+			t.Fatalf("a message of %d bytes: %.80q", len(m), m)
 		}
 	})
 }
@@ -470,6 +470,11 @@ func TestReconcileFetchesWhetherOrNotTheHostIsVerified(t *testing.T) {
 	ready(t, get(), metav1.ConditionTrue, "KeySetFetchFailed")
 }
 
+func fetchMessage(err error) string {
+	_, message := describeFailure(err)
+	return message
+}
+
 // Ready's message never carries what a resolver or a dial said: internal addresses, the cluster's DNS server, the
 // pod's own address, or whether an internal name exists. The fetch package's own errors still show.
 func TestFetchMessageLeaksNoAddress(t *testing.T) {
@@ -496,16 +501,23 @@ func TestFetchMessageLeaksNoAddress(t *testing.T) {
 	}
 	shown := map[string]error{
 		"404":                    &fetch.StatusError{Code: 404},
-		"names another issuer":   fmt.Errorf("%w: %q", fetch.ErrIssuerMismatch, "https://other.example.com"),
-		"redirect":               fmt.Errorf("%w (HTTP 302)", fetch.ErrRedirect),
-		"larger than its limit":  fmt.Errorf("%w: more than 32768 bytes", fetch.ErrTooLarge),
-		"not the JSON object":    fmt.Errorf("%w: not an object", fetch.ErrJSON),
-		"not an https URL on po": fmt.Errorf("jwks_uri: %w: %q", fetch.ErrURL, "http://keys.example.com"),
+		"names another issuer":   &fetch.Failure{Kind: fetch.ErrIssuerMismatch},
+		"HTTP 302":               &fetch.Failure{Kind: fetch.ErrRedirect, Detail: "HTTP 302"},
+		"more than 32768 bytes":  &fetch.Failure{Kind: fetch.ErrTooLarge, Detail: "more than 32768 bytes"},
+		"not an object":          &fetch.Failure{Kind: fetch.ErrJSON, Detail: "not an object"},
+		"not an https URL on po": &fetch.Failure{Kind: fetch.ErrURL},
 	}
 	for want, err := range shown {
-		if m := fetchMessage(err); !strings.Contains(m, want) {
-			t.Errorf("%q: %q", want, m)
+		// Whatever wraps a refusal is dropped, since it can be anyone's text.
+		for _, err := range []error{err, fmt.Errorf("the wrapper's text: %w", err)} {
+			if m := fetchMessage(err); !strings.Contains(m, want) || strings.Contains(m, "wrapper") {
+				t.Errorf("%q: %q", want, m)
+			}
 		}
+	}
+	// A kind without the typed error around it is no refusal of the fetch package's, so its text isn't trusted.
+	if m := fetchMessage(fmt.Errorf("%w: the wrapper's text", fetch.ErrJSON)); m != unreachableMessage {
+		t.Errorf("a bare kind: %q", m)
 	}
 }
 

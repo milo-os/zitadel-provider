@@ -81,17 +81,17 @@ func TestUsableKeys(t *testing.T) {
 		{"an RSA key with other primes", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB","oth":[]}`, rsaModulus(256)), false, `private key member "oth"`},
 		// A private member's name in another letter case most likely still holds private key material, so the
 		// owner is told to rotate the key.
-		{"a private member in upper case", ed("k1", `,"D":"AA"`), false, `private key member "D"`},
-		{"an RSA key with a mixed-case private member", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB","Dq":"AA"}`, rsaModulus(256)), false, `private key member "Dq"`},
+		{"a private member in upper case", ed("k1", `,"D":"AA"`), false, `private key member "d"`},
+		{"an RSA key with a mixed-case private member", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":%q,"e":"AQAB","Dq":"AA"}`, rsaModulus(256)), false, `private key member "dq"`},
 		{"a private member written with the Kelvin sign", ed("k1", `,"\u212a":"AA"`), false, "private key member"},
 		{"a member that appears twice", ed("k1", `,"x":"AA"`), false, `member "x" appears twice`},
 		// JWK member names are case-sensitive (RFC 7517), while Go's JSON decoding matches them in any case. A key
 		// with a member that differs from a JWK member only in letter case is left out, so a key is never checked
 		// under one name and published under another.
-		{"a modulus repeated in upper case", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":"AQ","N":%q,"e":"AQAB"}`, rsaModulus(256)), false, `member "N" differs from the JWK member "n" only in letter case`},
-		{"a kid repeated in upper case", ed("k1", `,"KID":"k2"`), false, `member "KID" differs from the JWK member "kid" only in letter case`},
-		{"an upper-case X beside x", ed("k1", `,"X":"AA"`), false, `member "X" differs from the JWK member "x"`},
-		{"an upper-case X alone", fmt.Sprintf(`{"kty":"OKP","crv":"Ed25519","kid":"k1","X":%q}`, edX), false, `member "X" differs from the JWK member "x"`},
+		{"a modulus repeated in upper case", fmt.Sprintf(`{"kty":"RSA","kid":"k1","n":"AQ","N":%q,"e":"AQAB"}`, rsaModulus(256)), false, `differs from the JWK member "n" only in letter case`},
+		{"a kid repeated in upper case", ed("k1", `,"KID":"k2"`), false, `differs from the JWK member "kid" only in letter case`},
+		{"an upper-case X beside x", ed("k1", `,"X":"AA"`), false, `differs from the JWK member "x"`},
+		{"an upper-case X alone", fmt.Sprintf(`{"kty":"OKP","crv":"Ed25519","kid":"k1","X":%q}`, edX), false, `differs from the JWK member "x"`},
 		{"a kid written with the Kelvin sign", ed("k1", `,"\u212aid":"k2"`), false, `differs from the JWK member "kid"`},
 		{"a use written with a long s", ed("k1", `,"u\u017fe":"sig"`), false, `differs from the JWK member "use"`},
 	}
