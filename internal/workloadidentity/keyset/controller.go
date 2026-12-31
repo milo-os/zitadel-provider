@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -119,9 +121,12 @@ func (c *Controller) Reconcile(ctx context.Context, req mcreconcile.Request) (ct
 			}
 			return ctrl.Result{}, fmt.Errorf("failed to update the issuer's status: %w", err)
 		}
+		ready, reason := false, ""
+		if c := meta.FindStatusCondition(issuer.Status.Conditions, iamv1alpha1.WorkloadIdentityIssuerReadyCondition); c != nil {
+			ready, reason = c.Status == metav1.ConditionTrue, c.Reason
+		}
 		log.Info("issuer status updated", "cluster", req.ClusterName, "issuer", issuer.Name,
-			"ready", meta.IsStatusConditionTrue(issuer.Status.Conditions, iamv1alpha1.WorkloadIdentityIssuerReadyCondition),
-			"keySetGeneration", issuer.Status.KeySetGeneration)
+			"ready", ready, "reason", reason, "keySetGeneration", issuer.Status.KeySetGeneration)
 	}
 	if listErr != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to list Domains: %w", listErr)
@@ -353,10 +358,13 @@ func evaluateFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now time.Time, 
 			ready, why, message := judge(published, dropped)
 			return ready, why, message, true
 		}
-		// UsableKeys judges the document's content, so its own words may be shown.
-		reason, message = iamv1alpha1.WorkloadIdentityIssuerKeySetFetchFailedReason, bounded(err.Error())
+		// UsableKeys' error can quote the document, which here a server sent: only its fixed one is passed on.
+		reason, message = iamv1alpha1.WorkloadIdentityIssuerKeySetFetchFailedReason, notAKeySetMessage
+		if stderrors.Is(err, errKeysMemberCase) {
+			message = errKeysMemberCase.Error()
+		}
 	} else {
-		message = fetchMessage(failure)
+		_, message = describeFailure(failure)
 	}
 	return keepFetched(issuer, now, grace, reason, message, reason)
 }
@@ -391,7 +399,8 @@ func keepFetched(issuer *iamv1alpha1.WorkloadIdentityIssuer, now time.Time, grac
 
 // deferred is evaluateFetched's answer for a pass that learned nothing new about the key set (every fetch slot taken,
 // or the host's limit reached): status stays as it is, unless the published key set is older than grace, when it is
-// cleared with KeySetStale, as a failing fetch's would be.
+// cleared with KeySetStale, as a failing fetch's would be. So a message from an earlier failure, or from an earlier
+// version, stays until a fetch of this issuer's reports or fetching is turned off, however long that takes.
 func deferred(status *iamv1alpha1.WorkloadIdentityIssuerStatus, now time.Time, grace time.Duration,
 	specChanged bool) (bool, string, string, bool) {
 	if specChanged || status.LastFetchTime == nil || status.KeySet == "" || now.Sub(status.LastFetchTime.Time) <= grace {
@@ -426,22 +435,25 @@ func setKeySet(status *iamv1alpha1.WorkloadIdentityIssuerStatus, keySet string) 
 // The fixed phrases Ready's message gives for a failure below HTTP. The issuer's owner reads status, so it never carries
 // what a resolver or a dial said: those name internal addresses, the cluster's DNS server and the pod's own address, and
 // whether an internal name exists. A name that doesn't resolve and one that resolves only to private addresses get the
-// same phrase. The raw error goes to the controller's log.
+// same phrase; the controller's log tells them apart by category.
 const (
 	unreachableMessage = "could not connect: the host has no public address that accepted a connection"
 	timeoutMessage     = "the request timed out"
 	certificateMessage = "the server's TLS certificate was not accepted for its host"
 	tlsMessage         = "the TLS handshake with the server failed"
 	noFetchRanMessage  = "no fetch could run: every fetch slot, or this host's share of them, was in use"
+	unreadableMessage  = "the response could not be read"
+	notAKeySetMessage  = "the document is not a JSON Web Key Set"
 )
 
 // errNoFetchRan stands for a pass whose cache couldn't refresh and answered with a key set older than the grace.
 var errNoFetchRan = stderrors.New("no fetch could run")
 
-// fetchMessage is what Ready's message may say about a failed fetch. Only the fetch package's own errors pass, bounded:
-// a URL refused by the API's rules, a redirect, an oversized body, an HTTP status, a body that isn't the JSON expected,
-// another issuer named. Anything else gets a fixed phrase.
-func fetchMessage(err error) string {
+// describeFailure sorts a failed fetch into a category, for the controller's log, and a message, for Ready and the log
+// both. Neither ever comes from err's text, which can hold the URL, an address or what a server sent. Only the fetch
+// package's own refusals and statuses keep their words, taken from the typed error itself, never from what wraps it.
+func describeFailure(err error) (category, message string) {
+	var refusal *fetch.Failure
 	var status *fetch.StatusError
 	var certificate *tls.CertificateVerificationError
 	var netErr net.Error
@@ -449,32 +461,61 @@ func fetchMessage(err error) string {
 	var record tls.RecordHeaderError
 	switch {
 	case stderrors.Is(err, errNoFetchRan):
-		return noFetchRanMessage
-	case stderrors.Is(err, fetch.ErrURL), stderrors.Is(err, fetch.ErrRedirect), stderrors.Is(err, fetch.ErrTooLarge),
-		stderrors.Is(err, fetch.ErrJSON), stderrors.Is(err, fetch.ErrIssuerMismatch), stderrors.As(err, &status):
-		return bounded(err.Error())
+		return "no_fetch_ran", noFetchRanMessage
+	case stderrors.Is(err, errReadPanicked):
+		return "panic", unreadableMessage
+	case stderrors.As(err, &status):
+		return "http_status", status.Error()
+	case stderrors.As(err, &refusal):
+		return refusalCategory(refusal.Kind), refusal.Error()
 	case stderrors.As(err, &certificate):
-		return certificateMessage
+		return "certificate", certificateMessage
 	case stderrors.Is(err, context.DeadlineExceeded), stderrors.As(err, &netErr) && netErr.Timeout():
-		return timeoutMessage
+		return "timeout", timeoutMessage
 	case stderrors.As(err, &alert), stderrors.As(err, &record), strings.Contains(err.Error(), "tls: "):
 		// Some handshake failures, such as a protocol version the server refuses, have no type of their own; the
 		// phrase is fixed, so matching their text shows nothing of it.
-		return tlsMessage
+		return "tls", tlsMessage
 	default:
-		return unreachableMessage
+		return connectionCategory(err), unreachableMessage
 	}
 }
 
-// fetchMessageBudget bounds the part of Ready's message that quotes a fetch's error.
-const fetchMessageBudget = 1024
-
-// bounded cuts a message to fetchMessageBudget bytes, on a character boundary.
-func bounded(message string) string {
-	if len(message) <= fetchMessageBudget {
-		return message
+func refusalCategory(kind error) string {
+	switch kind {
+	case fetch.ErrURL:
+		return "url_refused"
+	case fetch.ErrRedirect:
+		return "redirect"
+	case fetch.ErrTooLarge:
+		return "too_large"
+	case fetch.ErrJSON:
+		return "not_json"
+	case fetch.ErrIssuerMismatch:
+		return "issuer_mismatch"
+	default:
+		return "refused"
 	}
-	return strings.ToValidUTF8(message[:fetchMessageBudget], "") + "..."
+}
+
+// connectionCategory tells apart, for the log, the failures Ready's message gives one phrase.
+func connectionCategory(err error) string {
+	var refused *fetch.RefusedAddressError
+	var dns *net.DNSError
+	switch {
+	case stderrors.As(err, &refused):
+		return "address_refused"
+	case stderrors.As(err, &dns):
+		return "dns"
+	case stderrors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case stderrors.Is(err, syscall.ECONNRESET), stderrors.Is(err, io.EOF), stderrors.Is(err, io.ErrUnexpectedEOF):
+		return "connection_closed"
+	case stderrors.Is(err, syscall.EHOSTUNREACH), stderrors.Is(err, syscall.ENETUNREACH):
+		return "no_route"
+	default:
+		return "other"
+	}
 }
 
 // readyMessageBudget bounds Ready's message, well under the API's limit of 32,768 characters on a condition's

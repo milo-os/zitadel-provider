@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -44,6 +45,9 @@ type jwk struct {
 	Use *string `json:"use"`
 }
 
+// errKeysMemberCase refuses a document with a member such as "Keys", which Go's JSON decoding would read as "keys".
+var errKeysMemberCase = errors.New(`not a JSON Web Key Set: a member's name differs from "keys" only in letter case`)
+
 // UsableKeys returns the keys of a JSON Web Key Set that a token verifier can use, as a compact key set
 // in their original order, and a reason for each key it left out. A key is usable when it is an Ed25519
 // key (EdDSA), a P-256 key on the curve (ES256), or an RSA key with an odd modulus of 2048 to 8192 bits and
@@ -60,7 +64,7 @@ func UsableKeys(document string) (string, []string, error) {
 	}
 	for name := range members {
 		if name != "keys" && strings.EqualFold(name, "keys") {
-			return "", nil, fmt.Errorf("not a JSON Web Key Set: member %.64q differs from \"keys\" only in letter case", name)
+			return "", nil, errKeysMemberCase
 		}
 	}
 	var keys []json.RawMessage
@@ -75,13 +79,14 @@ func UsableKeys(document string) (string, []string, error) {
 	for i, raw := range keys {
 		public, reason := publicPart(raw)
 		if reason != "" {
-			dropped = append(dropped, fmt.Sprintf("key %d (kid %.64q): %s", i, kidOf(raw), reason))
+			// It is malformed or private, so nothing of its own is quoted, its kid included.
+			dropped = append(dropped, fmt.Sprintf("key %d: %s", i, reason))
 			continue
 		}
 		// Check the key as it is published.
 		var key jwk
 		if err := json.Unmarshal(public, &key); err != nil {
-			dropped = append(dropped, fmt.Sprintf("key %d (kid %.64q): a member has the wrong type", i, kidOf(raw)))
+			dropped = append(dropped, fmt.Sprintf("key %d: a member has the wrong type", i))
 			continue
 		}
 		if reason := unusable(key); reason != "" {
@@ -126,15 +131,19 @@ func publicPart(raw json.RawMessage) (json.RawMessage, string) {
 			return nil, "not a JSON object"
 		}
 		if names[name] {
-			return nil, fmt.Sprintf("member %.64q appears twice", name)
+			if !publicMembers[name] {
+				// Any other name is the document's own text, which a server may have sent.
+				return nil, "a member appears twice"
+			}
+			return nil, fmt.Sprintf("member %q appears twice", name)
 		}
 		names[name] = true
-		if isPrivate(name) {
-			return nil, fmt.Sprintf("it carries the private key member %.64q, so it is not published; "+
-				"remove it from the key set and rotate the key", name)
+		if member, ok := privateMember(name); ok {
+			return nil, fmt.Sprintf("it carries the private key member %q, so it is not published; "+
+				"remove it from the key set and rotate the key", member)
 		}
 		if member, ok := caseVariant(name); ok {
-			return nil, fmt.Sprintf("member %.64q differs from the JWK member %q only in letter case", name, member)
+			return nil, fmt.Sprintf("a member's name differs from the JWK member %q only in letter case", member)
 		}
 		if !publicMembers[name] || string(value) == "null" {
 			continue
@@ -164,25 +173,14 @@ func caseVariant(name string) (string, bool) {
 	return "", false
 }
 
-// isPrivate reports whether name is a private JWK member's, in any letter case.
-func isPrivate(name string) bool {
+// privateMember returns the private JWK member that name is, in any letter case.
+func privateMember(name string) (string, bool) {
 	for member := range privateMembers {
 		if strings.EqualFold(name, member) {
-			return true
+			return member, true
 		}
 	}
-	return false
-}
-
-// kidOf returns a key's "kid" member, read by its exact name, for a reason that names the key.
-func kidOf(raw json.RawMessage) string {
-	var members map[string]json.RawMessage
-	if json.Unmarshal(raw, &members) != nil {
-		return ""
-	}
-	var kid string
-	_ = json.Unmarshal(members["kid"], &kid)
-	return kid
+	return "", false
 }
 
 // unusable says why a key cannot verify tokens, or returns "" when it can.
@@ -237,7 +235,7 @@ func unusable(key jwk) string {
 		return "only Ed25519, P-256 and RSA keys are supported"
 	}
 	if key.Alg != nil && *key.Alg != algorithm {
-		return fmt.Sprintf(`"alg" %q does not match the key, which is %s`, *key.Alg, algorithm)
+		return `"alg" does not match the key, which is ` + algorithm
 	}
 	return ""
 }

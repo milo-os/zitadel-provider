@@ -184,9 +184,9 @@ func TestEvaluateNamesAKeyWithPrivateKeyMaterial(t *testing.T) {
 	issuer := inlineIssuer(`{"keys":[` + edKey + `,{"kty":"OKP","crv":"Ed25519","kid":"k3","x":"AA","d":"c2VjcmV0"}]}`)
 	Evaluate(issuer, metav1.Now())
 	c := condition(t, issuer, "Ready")
-	if !strings.Contains(c.Message, `kid "k3"`) || !strings.Contains(c.Message, "rotate the key") ||
-		strings.Contains(c.Message, "c2VjcmV0") {
-		t.Fatalf("Ready's message %q should name kid k3 and say to rotate it, without the member's value", c.Message)
+	if !strings.Contains(c.Message, "key 1: ") || !strings.Contains(c.Message, "rotate the key") ||
+		strings.Contains(c.Message, "k3") || strings.Contains(c.Message, "c2VjcmV0") {
+		t.Fatalf("Ready's message %q should say to rotate key 1, by its position and with nothing of its own", c.Message)
 	}
 	if strings.Contains(issuer.Status.KeySet, "k3") {
 		t.Fatalf("status.keySet %s publishes the key with private key material", issuer.Status.KeySet)

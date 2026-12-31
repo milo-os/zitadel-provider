@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,8 +48,13 @@ const (
 	maxEntries = 2048
 )
 
-// fetchLog records each failed attempt's raw error, once, for operators: status carries only fixed phrases for it.
+// fetchLog records each failed attempt, once, for operators: its stage and a category finer than status gives. Never the
+// URL or its host, which are a project's, nor the error's own text, which can hold both, an address or what a server
+// sent. A fetch serves every issuer with its URL, so the reconcile that reads it logs which issuer, and why.
 var fetchLog = logf.Log.WithName("workloadidentityissuer-fetch")
+
+// errReadPanicked stands for a panic while a response was read. The panic's value may quote the response.
+var errReadPanicked = errors.New("reading the response panicked")
 
 // fetcher is what the cache needs from *fetch.Fetcher.
 type fetcher interface {
@@ -128,7 +135,7 @@ func NewCache(f fetcher, slots int) *Cache {
 
 // entry is one URL's state. Its lock is never held during a fetch.
 type entry struct {
-	url        string
+	url        string // the cache's key: the stage, "discovery" or "keys", a space, and the URL
 	mu         sync.Mutex
 	fetching   bool
 	value      string // a discovery document's jwks_uri, or a key set
@@ -353,7 +360,8 @@ func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, hel
 			c.shares.done(share)
 			c.projectDone(project)
 			if p := recover(); p != nil {
-				err = fmt.Errorf("reading the response failed: %v", p)
+				fetchLog.Info("reading a response panicked", "type", fmt.Sprintf("%T", p), "stack", string(debug.Stack()))
+				err = errReadPanicked
 			}
 		}()
 		return get(ctx, etag)
@@ -364,7 +372,9 @@ func (c *Cache) refresh(ctx context.Context, e *entry, project, host string, hel
 	defer e.mu.Unlock()
 	e.fetching, e.attemptAt = false, at
 	if err != nil {
-		fetchLog.Info("a key fetch failed", "url", e.url, "failures", e.failures+1, "error", err.Error())
+		stage, _, _ := strings.Cut(e.url, " ")
+		category, message := describeFailure(err)
+		fetchLog.Info("a key fetch failed", "stage", stage, "category", category, "message", message, "failures", e.failures+1)
 		e.err = err
 		e.failures++
 		e.retryAt = at.Add(backoff(e.failures))

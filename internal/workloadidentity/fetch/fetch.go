@@ -48,6 +48,26 @@ var (
 	ErrIssuerMismatch = errors.New("the discovery document names another issuer")
 )
 
+// Failure is a refusal this package decided on itself. Its text is fixed, the kind and a detail, both from this file:
+// no URL, no address and nothing a server sent. So it can be shown to an issuer's owner, and logged. Any other error's
+// text, a transport's or a resolver's, can hold all three: neither show it nor log it.
+type Failure struct {
+	// Kind is one of the Err variables, for errors.Is.
+	Kind error
+	// Detail narrows Kind; empty when Kind says it all.
+	Detail string
+}
+
+func (e *Failure) Error() string {
+	if e.Detail == "" {
+		return e.Kind.Error()
+	}
+	return e.Kind.Error() + ": " + e.Detail
+}
+
+// Unwrap returns Kind.
+func (e *Failure) Unwrap() error { return e.Kind }
+
 // StatusError is a response other than 200, or other than 304 to a conditional request. It matches ErrStatus.
 type StatusError struct {
 	Code int
@@ -134,12 +154,12 @@ func (f *Fetcher) Get(ctx context.Context, rawURL string, limit int64, etag stri
 // get is Get with the URL's length limit given: a discovery document's URL is the issuer's, at most maxURLLength,
 // plus the well-known path.
 func (f *Fetcher) get(ctx context.Context, rawURL string, limit int64, etag string, maxLength int) (Result, error) {
-	if err := checkURL(rawURL, true, maxLength); err != nil {
+	if err := checkURL("the URL", rawURL, true, maxLength); err != nil {
 		return Result{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: %v", ErrURL, err)
+		return Result{}, &Failure{Kind: ErrURL, Detail: "no request can be made for it"}
 	}
 	agent := f.UserAgent
 	if agent == "" {
@@ -164,19 +184,19 @@ func (f *Fetcher) get(ctx context.Context, rawURL string, limit int64, etag stri
 		}
 		return Result{ETag: tag, MaxAge: maxAge(resp.Header), NotModified: true}, nil
 	case resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.StatusCode != http.StatusNotModified:
-		return Result{}, fmt.Errorf("%w (HTTP %d)", ErrRedirect, resp.StatusCode)
+		return Result{}, &Failure{Kind: ErrRedirect, Detail: fmt.Sprintf("HTTP %d", resp.StatusCode)}
 	case resp.StatusCode != http.StatusOK:
 		return Result{}, &StatusError{Code: resp.StatusCode}
 	}
 	if resp.ContentLength > limit {
-		return Result{}, fmt.Errorf("%w: %d bytes declared, the limit is %d", ErrTooLarge, resp.ContentLength, limit)
+		return Result{}, &Failure{Kind: ErrTooLarge, Detail: fmt.Sprintf("its declared length is over %d bytes", limit)}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return Result{}, err
 	}
 	if int64(len(body)) > limit {
-		return Result{}, fmt.Errorf("%w: more than %d bytes", ErrTooLarge, limit)
+		return Result{}, &Failure{Kind: ErrTooLarge, Detail: fmt.Sprintf("more than %d bytes", limit)}
 	}
 	return Result{Body: body, ETag: resp.Header.Get("ETag"), MaxAge: maxAge(resp.Header)}, nil
 }
@@ -186,7 +206,7 @@ func (f *Fetcher) get(ctx context.Context, rawURL string, limit int64, etag stri
 // issuerURI exactly, and its jwks_uri must pass CheckURL; another host is allowed. On a 304 it returns no jwks_uri:
 // the caller keeps the one it has.
 func (f *Fetcher) Discovery(ctx context.Context, issuerURI, etag string) (string, Result, error) {
-	if err := CheckURL(issuerURI, false); err != nil {
+	if err := checkURL("issuerUri", issuerURI, false, maxURLLength); err != nil {
 		return "", Result{}, err
 	}
 	r, err := f.get(ctx, strings.TrimSuffix(issuerURI, "/")+discoveryPath, DiscoveryLimit, etag, maxURLLength+len(discoveryPath))
@@ -202,14 +222,15 @@ func (f *Fetcher) Discovery(ctx context.Context, issuerURI, etag string) (string
 		return "", Result{}, err
 	}
 	if issuer != issuerURI {
-		return "", Result{}, fmt.Errorf("%w: %.128q", ErrIssuerMismatch, issuer)
+		return "", Result{}, &Failure{Kind: ErrIssuerMismatch,
+			Detail: `its "issuer" must equal issuerUri exactly, down to a trailing slash`}
 	}
 	jwksURI, err := stringMember(doc, "jwks_uri")
 	if err != nil {
 		return "", Result{}, err
 	}
-	if err := CheckURL(jwksURI, true); err != nil {
-		return "", Result{}, fmt.Errorf("jwks_uri: %w", err)
+	if err := checkURL("the document's jwks_uri", jwksURI, true, maxURLLength); err != nil {
+		return "", Result{}, err
 	}
 	return jwksURI, r, nil
 }
@@ -227,7 +248,7 @@ func (f *Fetcher) KeySet(ctx context.Context, jwksURI, etag string) (Result, err
 	}
 	keys, ok := doc["keys"]
 	if !ok || len(bytes.TrimLeft(keys, " \t\r\n")) == 0 || bytes.TrimLeft(keys, " \t\r\n")[0] != '[' {
-		return Result{}, fmt.Errorf("%w: no \"keys\" array", ErrJSON)
+		return Result{}, &Failure{Kind: ErrJSON, Detail: `no "keys" array`}
 	}
 	return r, nil
 }
@@ -247,77 +268,79 @@ func endsInNumber(host string) bool {
 // CheckURL applies the API's rules for issuerUri (query false) and explicitUrl (query true) to a URL the fetcher is
 // given or reads from a document: it starts with https:// in lower case, has a DNS hostname rather than an IP
 // address, uses port 443, carries no user information or fragment, and is at most 512 bytes long (the fetcher's own
-// bound; the API's schema counts 512 characters). Its errors quote the URL cut to 128 characters, since a URL read
-// from a document is remote text.
+// bound; the API's schema counts 512 characters). Its errors say what is wrong with the URL and never quote it.
 func CheckURL(raw string, query bool) error {
-	return checkURL(raw, query, maxURLLength)
+	return checkURL("the URL", raw, query, maxURLLength)
 }
 
-// checkURL is CheckURL with the length limit given.
-func checkURL(raw string, query bool, maxLength int) error {
+// checkURL is CheckURL with the length limit, and what its errors call the URL, given.
+func checkURL(name, raw string, query bool, maxLength int) error {
+	refuse := func(why string) error { return &Failure{Kind: ErrURL, Detail: name + " " + why} }
 	if len(raw) > maxLength {
-		return fmt.Errorf("%w: longer than %d bytes", ErrURL, maxLength)
+		return refuse(fmt.Sprintf("is longer than %d bytes", maxLength))
 	}
 	u, err := url.Parse(raw)
 	switch {
 	case err != nil:
-		return fmt.Errorf("%w: %.128q is not a URL", ErrURL, raw)
+		return refuse("is not a URL")
 	case !strings.HasPrefix(raw, "https://") || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.Opaque != "":
-		return fmt.Errorf("%w: %.128q", ErrURL, raw)
+		return refuse("does not start with https:// and a hostname")
 	case strings.ContainsAny(raw, "#@") || u.User != nil:
-		return fmt.Errorf("%w: %.128q has user information or a fragment", ErrURL, raw)
+		return refuse("has user information or a fragment")
 	case strings.HasPrefix(raw, "https://[") || endsInNumber(u.Hostname()):
-		return fmt.Errorf("%w: %.128q names an IP address", ErrURL, raw)
+		return refuse("names an IP address")
 	case u.Port() != "" && u.Port() != "443":
-		return fmt.Errorf("%w: %.128q uses port %.8s", ErrURL, raw, u.Port())
+		return refuse("uses a port other than 443")
 	case !query && (u.RawQuery != "" || u.ForceQuery):
-		return fmt.Errorf("%w: %.128q has a query", ErrURL, raw)
+		return refuse("has a query")
 	}
 	return nil
 }
 
 // strictObject decodes one JSON object, refusing invalid UTF-8, duplicate members and anything after the object.
 func strictObject(body []byte) (map[string]json.RawMessage, error) {
+	refuse := func(why string) error { return &Failure{Kind: ErrJSON, Detail: why} }
 	if !utf8.Valid(body) {
-		return nil, fmt.Errorf("%w: invalid UTF-8", ErrJSON)
+		return nil, refuse("invalid UTF-8")
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return nil, fmt.Errorf("%w: not an object", ErrJSON)
+		return nil, refuse("not an object")
 	}
 	out := map[string]json.RawMessage{}
 	for dec.More() {
 		tok, err := dec.Token()
 		name, ok := tok.(string)
 		if err != nil || !ok {
-			return nil, fmt.Errorf("%w: a malformed member", ErrJSON)
+			return nil, refuse("a malformed member")
 		}
 		if _, dup := out[name]; dup {
-			return nil, fmt.Errorf("%w: the member %.64q appears twice", ErrJSON, name)
+			return nil, refuse("a member appears twice")
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrJSON, err)
+			return nil, refuse("a member's value is not valid JSON")
 		}
 		out[name] = value
 	}
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
-		return nil, fmt.Errorf("%w: an unterminated object", ErrJSON)
+		return nil, refuse("an unterminated object")
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("%w: data after the object", ErrJSON)
+		return nil, refuse("data after the object")
 	}
 	return out, nil
 }
 
+// stringMember reads the member called name, which this package chose, so its errors may quote it.
 func stringMember(doc map[string]json.RawMessage, name string) (string, error) {
 	raw, ok := doc[name]
 	if !ok {
-		return "", fmt.Errorf("%w: no %q", ErrJSON, name)
+		return "", &Failure{Kind: ErrJSON, Detail: fmt.Sprintf("no %q", name)}
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", fmt.Errorf("%w: %q is not a string", ErrJSON, name)
+		return "", &Failure{Kind: ErrJSON, Detail: fmt.Sprintf("%q is not a string", name)}
 	}
 	return s, nil
 }
