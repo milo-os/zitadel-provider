@@ -124,8 +124,8 @@ func (f *Fetcher) transport() *http.Transport {
 		// The transport asks for gzip and inflates it; the body's cap then counts the inflated bytes.
 		DisableCompression:     false,
 		MaxResponseHeaderBytes: 64 << 10,
-		MaxIdleConnsPerHost:    2,
-		IdleConnTimeout:        90 * time.Second,
+		// Each request has a connection of its own, closed once its response is read.
+		DisableKeepAlives: true,
 	}
 }
 
